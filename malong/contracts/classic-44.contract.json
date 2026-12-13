@@ -17,7 +17,7 @@
       "manifest_sha256": "sha256:64c2e4919aacaa624da73ade8cc63c5ca057f41da6de2dee6b4b132b10a97b9f",
       "schema_sha256": "sha256:700a5925e4c87f8df3ef32d537b4142456afef6b5a839ade5764f9373cfcdd92",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:3f1155c68b8388ae0c714ff200c40931da60ee7f8254709632fa7416a01e1ec2",
+      "handler_sha256": "sha256:dbefc84bee9966d4acd86a0a358fc8afdeb42d1c872a2c688e887a441bee77fa",
       "params": {
         "required": [
           "workspace_dir"
@@ -33,6 +33,7 @@
         "status": "none"
       },
       "test_refs": [
+        "tests/test-dsh-bridge.js",
         "tests/test-g3-acceptance.js",
         "tests/test-invoke-capability.js",
         "tests/test-invoke-stdio.js",
@@ -62,7 +63,7 @@
       "manifest_sha256": "sha256:85dd06b8b6f2450ac029825f909ba29f95d5d425178a8497f6d88f8c1a04259c",
       "schema_sha256": "sha256:acd801ea4a8596493bf2e3b0c0fc1ef4399d57b5ff901ce87b6288b5835d627b",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:d5ace52db779ddc2ab484ac966de1e45e2b7975cfcd3ce40c1b5e746833dc642",
+      "handler_sha256": "sha256:c3a1c8066aafea4017d3bd69c26b6a62d175235813ca2fe1722255ef54d60ac5",
       "params": {
         "required": [
           "file",
@@ -109,7 +110,7 @@
       "manifest_sha256": "sha256:aa5cd1af8bd6875b224272d2729543f48cd25c704ca2bfa41bcd3a5f48ed8c53",
       "schema_sha256": "sha256:836eaf573e343bdf42194c1cb7c26f9dd28b79d24d5c3123e0dea1bbb05cc9ef",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:79198bb839258efc2a0f83e6c722bf43ede7289339d44792d01275f68eb261e0",
+      "handler_sha256": "sha256:85e1a742e1fb9994bfdb50ee435f0abff92c216e9bdc43e75481711ffd082869",
       "params": {
         "required": [
           "file",
@@ -126,6 +127,7 @@
       },
       "test_refs": [
         "tests/test-g3-acceptance.js",
+        "tests/test-invoke-safety.js",
         "tests/test-s5-catalog.js"
       ],
       "unresolved": [
@@ -167,6 +169,8 @@
       },
       "test_refs": [
         "tests/test-g3-acceptance.js",
+        "tests/test-recheck-072.js",
+        "tests/test-recheck-074.js",
         "tests/test-s4-audit.js",
         "tests/test-s5-catalog.js",
         "tests/test-wp03-routes-edges.js"
@@ -193,7 +197,7 @@
       "manifest_sha256": "sha256:bcb5eddcb8434d8c1d073a6fc963ec0da815337e60438d5176327854f32e85fb",
       "schema_sha256": "sha256:041b05273eefc32230f60e63739bd3d0cebe43cdba8f7e9fe566578d57b4dd1d",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:79d6cefa8c932a95798206fc247f2f3c7b6407499db36edc316828924c9224b8",
+      "handler_sha256": "sha256:2cd9b4855fc75ca4bce1824ef75df88d1534c21a25816c342fcceb9f57531977",
       "params": {
         "required": [
           "query",
@@ -275,7 +279,7 @@
       "manifest_sha256": "sha256:0cc2d67af5f2c223c5d8965617ba29c166db6203138f502b21b1f33546b87f5f",
       "schema_sha256": "sha256:8fd4cd122a52a618f8e33d4d9b8a1967b1fb0613f41fe670c889d94ca149bf7e",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:8b98151c7cb12d388d741656c1295f936101a612b6e42a2c6a5c4c466cae3dea",
+      "handler_sha256": "sha256:99fc628ad26373e39dcccce94f3d42b5c34945e01c6c29fd0c94fa326348ef3e",
       "params": {
         "required": [
           "workspace_dir"
@@ -455,16 +459,18 @@
         "whitespace-tolerant"
       ],
       "dependencies": [],
-      "manifest_sha256": "sha256:e788207cd9379c4a7bdb73aa441f347eaf7a0019bb90ce426b49596ce15d01ab",
-      "schema_sha256": "sha256:198d15a0920e710375898669a6fb4128a03a6bca36e35b9773625f1e06c40c59",
+      "manifest_sha256": "sha256:dfd96aecade854aa60b113470fb3c4ff26d1885ff7d2fce3c21c92e50ccfbe41",
+      "schema_sha256": "sha256:de2000756b8a21d157470c8e7c4eabb37ce8ee405a2b77a5324569a081f43dc9",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:da6a4b950355196739c329846cbfa4bc98a8e3a3bdec921e6d95aad2e185a4e7",
+      "handler_sha256": "sha256:0fb819cb796ae723fc8c9c846a05065ade6d376db2ef49bcd4c13490fe2aa8a8",
       "params": {
         "required": [
           "edits",
           "file"
         ],
         "properties": [
+          "allow_protected_path",
+          "base_version",
           "dry_run",
           "edits",
           "file",
@@ -484,6 +490,9 @@
         "tests/test-health-check.js",
         "tests/test-r10.js",
         "tests/test-readonly-mode.js",
+        "tests/test-recheck-072.js",
+        "tests/test-recheck-073.js",
+        "tests/test-recheck-074.js",
         "tests/test-s1-entry.js",
         "tests/test-s5-catalog.js",
         "tests/test-tool-registry.js",
@@ -565,10 +574,10 @@
         "transaction"
       ],
       "dependencies": [],
-      "manifest_sha256": "sha256:f7d82319af095c4d3ade75a4aca0441b204aa8e45f1d8d59adc4745604b1cc5c",
-      "schema_sha256": "sha256:bade4ed048417e8d54c7cacae5ed5aeaa36123e6d39477700a86a87255e82593",
+      "manifest_sha256": "sha256:f9d79b3d3e76c8a032fea69dac366c943f398c450100291352091ca4bbe1cef3",
+      "schema_sha256": "sha256:b43fa160747409bde7b0e64c51a94da1aa98bbfdc11fa01f2a576cb9526dc2d7",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:2a85e1a4cbafedf40fbd8418d8eb4de0ee865acfeef33c7cd9d06fa144edac93",
+      "handler_sha256": "sha256:e69054f30d5592b229c21996b3e86a04baa9999eb74b1d30ffb84a37e749580e",
       "params": {
         "required": [
           "action",
@@ -576,6 +585,7 @@
         ],
         "properties": [
           "action",
+          "allow_protected_path",
           "atomic",
           "content",
           "create",
@@ -793,7 +803,7 @@
       "manifest_sha256": "sha256:8e1c548a4e2f7b3b197061f67c7d223a336eda0cf0022c8f913e4c8c0b0409df",
       "schema_sha256": "sha256:43ec76ce8ade61b82256020539bd370614ab5efb5ac28bf6e6985eeafbfe610f",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:8208acdbb880ea010e98fcb5819450c8682863fec7a0e2ca49ab8f2f7283923b",
+      "handler_sha256": "sha256:8f333c2d42c8cdf53c8972e6a4095c213716dee5b28d7904c3e1bba7260ae188",
       "params": {
         "required": [
           "file",
@@ -814,6 +824,8 @@
         "tests/test-dep-graph-project.js",
         "tests/test-feedback-list.js",
         "tests/test-g3-acceptance.js",
+        "tests/test-recheck-073.js",
+        "tests/test-recheck-074.js",
         "tests/test-s4-maintain.js",
         "tests/test-s5-catalog.js"
       ],
@@ -917,7 +929,7 @@
       "manifest_sha256": "sha256:b4f5d5164a084ed32acc22ebd5427495149bc15b8f9799898ec39e12c29990fa",
       "schema_sha256": "sha256:1ea371fa274e46e957ec5a399419170dc0dcf432c0236e3eb2cdaa524f84c43a",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:cefbaed03145c9d515346483fe4e09e6365bb33a8ceaa804e4c5d7c4354d14b1",
+      "handler_sha256": "sha256:2ae68711f778628effd525a487215430c5760a5c2e9dd0aae20acc2ff6bc575e",
       "params": {
         "required": [
           "file",
@@ -955,20 +967,26 @@
         "system"
       ],
       "dependencies": [],
-      "manifest_sha256": "sha256:b2a2bda9a5d385c54b015776281c11ba9f3f6567d671a0a9a1e5b5a4b09b81a1",
-      "schema_sha256": "sha256:63fd6fbaf327d6915692fa71f87160eca34c414fc23fa58d4c905c41b70b6efd",
+      "manifest_sha256": "sha256:11e85cc7e937b34111e5765cce538b8efee14ad99a4c2d7e64e603ba5243b721",
+      "schema_sha256": "sha256:8840a66ea85841dd001d22dc300335a4a881e7f8c5c3cc80c5ee0d73d1f13df6",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:acf1a3c09200b732a187afedf4e277c60276a5bcc50e0c741a2b1672895e3a4c",
+      "handler_sha256": "sha256:6fc64ff07db2c259981448aa8da3f2d12cbf8ed797ba1f99ba808d113ee5edac",
       "params": {
         "required": [],
         "properties": [
           "action",
+          "detail",
           "dry_run",
+          "full",
           "max_age_days",
           "stats"
         ]
       },
-      "enums": {},
+      "enums": {
+        "detail": [
+          "full"
+        ]
+      },
       "action_dispatch": {
         "status": "extracted",
         "values": [
@@ -986,6 +1004,7 @@
         "tests/test-invoke-capability.js",
         "tests/test-mcp-server-timeout.js",
         "tests/test-mcp-server.js",
+        "tests/test-parse-daemon-lifecycle.js",
         "tests/test-r2-semaphore.js",
         "tests/test-r9.js",
         "tests/test-readonly-mode.js",
@@ -1016,7 +1035,7 @@
       "manifest_sha256": "sha256:41d79b7be9b78bdd68641dd7972d789a03e5e3044f8ba666d59b4a3b0877fed4",
       "schema_sha256": "sha256:3e1d48497824ff57e3b978a7ca8801eb9a19d5120c3c4b5f8cacd316de4f17ba",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:7ac6ae7cdf36882135774506372e1ae3c2e0f2e2c7d7ce35373ea8c5ed85c9f4",
+      "handler_sha256": "sha256:2b860af2d571a3aef0ec72afa5c70db17b6414dfc2840f3a7550eeb317f643fd",
       "params": {
         "required": [
           "file",
@@ -1125,7 +1144,7 @@
       "manifest_sha256": "sha256:e2d5d9bbb933a78f7f4ce9e93c54d7cedca8f9d75854265e46753b809f49c13b",
       "schema_sha256": "sha256:47ca7efcb63eb137666a16d8acc047e0063ffeb0ab40be6f606dcdce77d66c78",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:199c2fa64b973927100244648eafb52daf796b26ffa9dc100f3250744396bdb6",
+      "handler_sha256": "sha256:f4e0d87078935a6f6481d379fc9911a0bdbb4224eeb9a2186f62b89f6bd8ce1a",
       "params": {
         "required": [
           "file",
@@ -1256,7 +1275,7 @@
       "manifest_sha256": "sha256:bd9bb0313ccb28d0724f8758b80ebbf33833f526240c5fa3b672c0d063a85539",
       "schema_sha256": "sha256:1096e0cf78fdef03394c8b49d80fe29a3273e683a65bd0c49f0aa1c33de6fdd4",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:e0c57e4d67831ff8502387c671ced288cc5ff0ae318b522963668205e99c103e",
+      "handler_sha256": "sha256:b734ecc95177934f4fa7c8ac55da9701dbbd2b7e4b53350137f6394fe614b213",
       "params": {
         "required": [
           "file",
@@ -1303,7 +1322,7 @@
       "manifest_sha256": "sha256:8e86fa8056deac937ca213da844c49564baed0c60105259e8116ac1b6d3a2032",
       "schema_sha256": "sha256:3e832a4f7bfec67853b5bb1d237f496bbd3ae05d80d3cc131c33c36b0cfa005c",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:836252a142ebe8ca9e05ce8db15213a33e690ea03e830aa2b0b96d813d6ac9cc",
+      "handler_sha256": "sha256:448dcd97839397695635ba7b89210d311b524873b72a0f0b95bb1edd0b577b35",
       "params": {
         "required": [
           "workspace_dir"
@@ -1380,7 +1399,7 @@
       "manifest_sha256": "sha256:d06673477307b583503f0343ed71a484034a77f847a670e326c44eda1ff7a883",
       "schema_sha256": "sha256:136ebc37c2e05596d711d412febab496fcd131f8515e79d60d939993f14b7766",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:177c1bded93463ef664507647fe1f9bc6da428275f02e80327dfe4d3076922f1",
+      "handler_sha256": "sha256:92e079817e6c971cbb9ee764245fcb0e2d8e794bb67e24ac0f13be42ddc2b082",
       "params": {
         "required": [
           "symbol",
@@ -1422,10 +1441,10 @@
         "init"
       ],
       "dependencies": [],
-      "manifest_sha256": "sha256:ef70b54ab9b4e521a5663cae6b86fbf285685be8be6cb02be8a38ecaa6e2246e",
+      "manifest_sha256": "sha256:20cbebb8aacbeed8a8055eb5e1acc356123fcd4431a898d44213b29d723e8f34",
       "schema_sha256": "sha256:c2f0e99fb44db5f41112e2d9276b7258b71beaa42613d119223fb805dd2e26bd",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:adcc1dc76b97309019b842848b79f31c23d9e5c37dcb3d593ee2dbd6e14869bb",
+      "handler_sha256": "sha256:69f67018750b440949f90b4d422886ee7ab2cfcda1585bb089a89caacd578084",
       "params": {
         "required": [],
         "properties": [
@@ -1525,7 +1544,7 @@
       "manifest_sha256": "sha256:4a940ca29c40b621fe7a7ab2afad937f244b34e411b8bf02a94beaae99b77d8e",
       "schema_sha256": "sha256:0f01dcad77989dc61baf0788bd7d7406db545202237e4648c6c66eab043f9c0c",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:97fa719ad7350efbdec95facbaeaa07cbecc3cbd7ffae28b2f265472c07abfa9",
+      "handler_sha256": "sha256:67735b061ade89677360af8df4bd227ae965479d5a3f47021d9651980723c814",
       "params": {
         "required": [
           "workspace_dir"
@@ -1572,7 +1591,7 @@
       "manifest_sha256": "sha256:b9a60fa7b3f66e1f883d4070fd907ac319be4f7df9fdfceb2513750f322f7220",
       "schema_sha256": "sha256:50b5f69174a5f52d94e76b2d4376dc1a0b8f55d9392dcafd2ea97f758d0ded5c",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:30f181dbfee87fc2c884fec914215b921b1fb119f314aab0ffad0469f82b8209",
+      "handler_sha256": "sha256:a089381d676fcf984e528c6ea1fc9de48206b765392fc0172e658142115efbb5",
       "params": {
         "required": [
           "file",
@@ -1614,7 +1633,7 @@
       "manifest_sha256": "sha256:d14e06f86c820852944952bb1d7111d5255c25503ee45cc945f4e92fe1a332b5",
       "schema_sha256": "sha256:34296627aaece6942de17ccfcce04887b2f1844c4e3430ed2eaa1f7c0858c52a",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:dfad0603a44279e533086737a60584ab36c4fae2c484daea79dbf959ba11eae2",
+      "handler_sha256": "sha256:87f4f79150fedfc8c1450c288bbe527de14ead524375d044a45582aad5ddce16",
       "params": {
         "required": [
           "workspace_dir"
@@ -1659,7 +1678,7 @@
       "manifest_sha256": "sha256:4760632248f3bd165c07cd22cf73595aa6df04511cf0c6e776db1207d2e83b60",
       "schema_sha256": "sha256:0f91af80e917176c0d50fb0a86e1df81b2d2e243c2bd25cdd902d36696f13e1a",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:de45afdd8ff894b92ca253c9a84689b99d015377204937034542721893b97881",
+      "handler_sha256": "sha256:cf8554837a221ead184dbd22c11c7c512b64b5452e863718ced431c46a43780f",
       "params": {
         "required": [
           "file",
@@ -1784,7 +1803,7 @@
       "manifest_sha256": "sha256:877387c111e9e0c01b09efe00d98ee218b0acf1eb36c54b46710d31e7fa3498e",
       "schema_sha256": "sha256:59d44124ad8859a1402310f26c5a696803e234c80f4c69f1733bdd31758d8092",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:a3e301150670c0d683a3fcf3429ac3f3f3d127b95ec1eb8604c4a7844e2fc5f4",
+      "handler_sha256": "sha256:a76e9dc232d5579ee10834caaf53e553e1f155cc078f454bcb911163341507dc",
       "params": {
         "required": [
           "query",
@@ -1826,7 +1845,7 @@
       "manifest_sha256": "sha256:a9c376e0303bc42e2fce13af9a291e0421eec8e9edd7ff01395ab379de1e09a7",
       "schema_sha256": "sha256:12e62e33bc3ed591554ff634a84c4aac9676c69520367e20fefee79ed4849756",
       "handler": "./handler.js",
-      "handler_sha256": "sha256:77bae768ba41eabcd9e430a898b88e1cab10e7166b5495dee16e2ad674c24464",
+      "handler_sha256": "sha256:86c02f17b525915d0c78d95a30c86e98e507fa8b92ac15baf6f4688d26280929",
       "params": {
         "required": [
           "action",
@@ -1861,6 +1880,7 @@
       "test_refs": [
         "tests/test-code-query.js",
         "tests/test-g3-acceptance.js",
+        "tests/test-invoke-safety.js",
         "tests/test-s5-catalog.js",
         "tests/test-tool-registry.js",
         "tests/test-workflow-closure.js"
@@ -1949,6 +1969,8 @@
       },
       "test_refs": [
         "tests/test-g3-acceptance.js",
+        "tests/test-invoke-safety.js",
+        "tests/test-recheck-072.js",
         "tests/test-s5-catalog.js"
       ],
       "unresolved": [
@@ -1988,10 +2010,12 @@
         "status": "none"
       },
       "test_refs": [
+        "tests/test-b04-persistence.js",
         "tests/test-g3-acceptance.js",
         "tests/test-invoke-capability.js",
         "tests/test-r3-unverified-handoff.js",
         "tests/test-s2-check.js",
+        "tests/test-s2-control.js",
         "tests/test-s5-catalog.js",
         "tests/test-test-bridge-run.js"
       ],
@@ -2012,8 +2036,8 @@
         "write"
       ],
       "dependencies": [],
-      "manifest_sha256": "sha256:e5970228e0d657da74badd6597a53becb5688abdbd584edc80f8c47da4991ee5",
-      "schema_sha256": "sha256:cb077be33d4eadd3f8b76671ae69ae75eeec902500498652d0d032475732e51a",
+      "manifest_sha256": "sha256:f2e1947c204ad4ca376a843eb6ac9700ed3dd06b8d61cd6f3890e9d4edab68c2",
+      "schema_sha256": "sha256:6d610e214fe6e73f5db9c0eff321cb946f10ce2d2b8027145477b24231a82f05",
       "handler": "./handler.js",
       "handler_sha256": "sha256:9c8b4f307369b3082a837bb0128c2f70e16b62b55552769424a51c01c8ed0450",
       "params": {
@@ -2024,6 +2048,7 @@
           "workspace_dir"
         ],
         "properties": [
+          "allow_protected_path",
           "allow_unsafe_no_base",
           "base_version",
           "boundary",
@@ -2088,8 +2113,8 @@
         "write"
       ],
       "dependencies": [],
-      "manifest_sha256": "sha256:0e42b2a57fdca30296d340a64bdd5e5eafa971aab80f80da179c0d012edb1b14",
-      "schema_sha256": "sha256:7a00f242ab754c39e9b4bd3dec919465901493d33c5b755b6af417d80991e376",
+      "manifest_sha256": "sha256:430c4da22cc3e89d1692f537a5a6169ef314bc45db7d7e989cec31d4f05d6ce9",
+      "schema_sha256": "sha256:6f10ab3a0273f3f21fb4df1660c556dbe9fef8cc82c00f6a8f8e53ef43aa3365",
       "handler": "./handler.js",
       "handler_sha256": "sha256:b418a58a773e18bb81a7b74cb46faeac8575172ac60281edcc910001815d36e9",
       "params": {
@@ -2098,6 +2123,7 @@
           "writes"
         ],
         "properties": [
+          "allow_protected_path",
           "allow_unsafe_no_base",
           "policy",
           "safety",

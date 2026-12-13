@@ -197,7 +197,7 @@ console.log('== WP01 出口一致性：同快照 status/read/resume 同一有效
   const st = await statusMod.handle({ workspace_dir: ws, task_id: 'task_exit1' })
   const rs = await control.handle({ workspace_dir: ws, task_id: 'task_exit1', action: 'resume' })
   const rd = await readMod.handle({ workspace_dir: ws, task_id: 'task_exit1', locator: { file_path: 'x.txt' } }, { codeIndexService: null })
-  assert(st.observation.result_stale === true && rs.observation.result_stale === true && rd.observation.result_stale === true, '外部改文件 → status/resume/read 三出口同判 result_stale（一个事实一个答案）')
+  assert(st.observation.result_stale === true && rs.observation.result_stale === true && rd.observation.task_evidence_stale === true, '外部改文件 → status/resume/read 三出口同判 stale（read 字段名为 task_evidence_stale）')
   assert(st.observation.stale_reason === 'file_change' && rs.observation.stale_reason === 'file_change' && rd.observation.stale_reason === 'file_change', '三出口 stale_reason 一致（同一投影实现）')
   assert(st.observation.progress === 'stale' && rs.observation.progress === 'stale' && rd.observation.progress === 'stale', '三出口 progress=stale 一致')
   assert(typeof rd.observation.in_flight === 'number' && rd.observation.in_flight === 0, 'read 透出 in_flight 计数（WP01 统一口径）')
@@ -259,6 +259,21 @@ console.log('== P1（0.5.17 狗粮）：写后哈希 fallback 不得永久闩锁
   const dEv = [{ evidence_id: 'ev_p1u', kind: 'test', result: 'passed', goal_revision: 1, depends_on: [{ file: 'p1.js', hash: sha('v1') }] }]
   const d = projectEffectiveState(ws, mk(dOp, dEv))
   assert(d.progress === 'done' && d.freshness.result_stale === false, 'P1-d undo 回旧内容 + 重验 → done/新鲜（旧实现永久 stale）')
+}
+
+console.log('== trial2：protocol-gap 的 verifier 复用升级（status/control 不再推回 protocol）==')
+{
+  const { protocolGapKinds, checkReuseArgs, envUnverified } = await import(pathToFileURL(join(__dirname, '..', 'tools', 'entry-shared.js')).href)
+  const gapEv = { evidence_id: 'ev_gap', kind: 'test', result: 'skipped', goal_revision: 1, operation_id: 'op_gap', actual: { ran: true, exit_code: 0, notice: 'Test command exited 0 but reported 0 tests (no match); not counted as a pass.' } }
+  const tGap = baseTask({ result_kind: 'partial', evidence: [gapEv], operations: [{ operation_id: 'op_gap', kind: 'check', state: 'succeeded', checks: ['test'], verifier: 'protocol' }] })
+  assert(JSON.stringify(protocolGapKinds(tGap, ['test'])) === '["test"]', 'trial2 protocolGapKinds：ran+exit0 的 skipped 判为协议缺口')
+  assert(checkReuseArgs(tGap, ['test'], { workspaceDir: ws }).verifier === 'exit', 'trial2 checkReuseArgs：协议缺口时重跑建议升级 verifier=exit（不再推回 protocol 死循环）')
+  const uv = envUnverified(tGap)
+  assert(uv && uv.protocol_gap === true, 'trial2 envUnverified：标记 protocol_gap 供 next_action 走 exit 分支文案')
+  const tNoRun = baseTask({ result_kind: 'partial', evidence: [{ ...gapEv, actual: { ran: false, exit_code: null } }], operations: [] })
+  assert(protocolGapKinds(tNoRun, ['test']).length === 0, 'trial2 protocolGapKinds：未真跑的 skipped 不算协议缺口（不升级）')
+  const tExit = baseTask({ result_kind: 'partial', evidence: [{ ...gapEv, provenance: { verifier: 'exit' } }], operations: [] })
+  assert(protocolGapKinds(tExit, ['test']).length === 0, 'trial2 protocolGapKinds：已按 exit 判定的证据不重复升级')
 }
 
 console.log(`\n=== test-effective-state: ${passed} passed, ${failed} failed ===`)

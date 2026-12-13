@@ -117,8 +117,40 @@ try {
     // 该有的
     const one = JSON.parse(raw.trim().split('\n')[0])
     assert(one.v === 1, '④ 版本化事件格式 v=1')
+    assert(one.trace_schema_version === 3, `④ trace_schema_version=3（得 ${one.trace_schema_version}）`)
+    assert(typeof one.product_version === 'string' && one.product_version.length > 0, '④ product_version 可见')
+    assert(typeof one.build_commit === 'string' && one.build_commit.length > 0, '④ build_commit 可见（unknown 也合法）')
+    assert(typeof one.build_id === 'string' && one.build_id.length > 0, '④ build_id 可见（unknown 也合法）')
+    assert(typeof one.artifact_hash === 'string' && one.artifact_hash.length > 0, '④ artifact_hash 可见（unknown 也合法）')
+    assert(typeof one.build_info_source === 'string' && one.build_info_source.length > 0, '④ build_info_source 可见')
+    assert(typeof one.process_instance === 'string' && /^pi-/.test(one.process_instance), `④ process_instance 是独立进程身份（得 ${one.process_instance}）`)
+    assert(!one.host_session, '④ 未注入可信 MALONG_HOST_SESSION 时不伪造 host_session')
+    assert(typeof one.interface === 'string' && one.interface.length > 0, '④ interface 可见')
+    assert(typeof one.host === 'string' && one.host.length > 0, '④ host 可见（unknown 也合法）')
     assert(typeof one.ts === 'string' && !Number.isNaN(Date.parse(one.ts)), '④ ISO 时间戳')
     assert('call_id' in one && 'tool' in one && 'phase' in one, '④ 必需字段齐备')
+  }
+
+  // ── ④b 可信 host_session：只认显式 MALONG_HOST_SESSION；process_instance 稳定且独立 ──
+  {
+    process.env.MALONG_TRACE = 'all'
+    const dir = freshState('hostsession')
+    process.env.MALONG_HOST_SESSION = 'trusted-host-session-abc'
+    try {
+      const tr = await loadTrace()
+      tr.traceStarted({ tool: 'code_read', callId: 'c-host' })
+      tr.traceFinished({ tool: 'code_read', callId: 'c-host', summary: { outcome: 'ok' } })
+      const entries = tr.readTraceEntries().filter(e => e.call_id === 'c-host')
+      assert(entries.length === 2, '④b started/finished 两条都在')
+      assert(entries.every(e => /^hs-/.test(e.host_session || '')), '④b 可信 host_session 只落短哈希')
+      assert(!entries.some(e => String(e.host_session || '').includes('trusted-host-session-abc')), '④b host_session 原文不落盘')
+      assert(entries.every(e => e.host_session_source === 'host_env'), '④b host_session_source=host_env')
+      assert(entries[0].process_instance === entries[1].process_instance, '④b process_instance 在同一调用链稳定')
+      assert(/^pi-/.test(entries[0].process_instance || ''), '④b process_instance 不是 session 的别名')
+    } finally {
+      delete process.env.MALONG_HOST_SESSION
+    }
+    void dir
   }
 
   // ── ⑤ 崩溃窗：只有 started 没有 finished → triage 能判定 ──
@@ -137,11 +169,20 @@ try {
   {
     const tr = await loadTrace()
     const s1 = tr.summarizeToolResult({ status: 'ok' })
-    assert(s1.verification === 'not_run', `⑥ 仅 success 时 verification=not_run（得 ${s1.verification}）`)
+    assert(s1.verification === 'unknown', `⑥ 无证据且无声明时 verification=unknown，不冒充 not_run（得 ${s1.verification}）`)
     const s2 = tr.summarizeToolResult({ status: 'ok', readback_verified: true })
-    assert(s2.verification === 'verified', '⑥ 显式 readback_verified 才算 verified')
+    assert(s2.verification === 'unknown', `⑥ readback 不得推导业务 verified（得 ${s2.verification}）`)
+    assert(s2.readback === 'matched', `⑥ readback_verified=true → readback=matched（得 ${s2.readback}）`)
     const s3 = tr.summarizeToolResult({ status: 'ok', readback_verified: false })
-    assert(s3.verification === 'failed', `⑥ readback_verified=false → failed（得 ${s3.verification}）`)
+    assert(s3.verification === 'unknown', `⑥ readback_verified=false 不是 failed（得 ${s3.verification}）`)
+    assert(s3.readback === 'not_attempted', `⑥ readback_verified=false → not_attempted（得 ${s3.readback}）`)
+    // A01：只有真实检查证据才能 verified/failed；readback 只说明是否做了独立读回
+    const s6 = tr.summarizeToolResult({ status: 'ok', observation: { evidence: [{ kind: 'test', result: 'passed' }] } })
+    assert(s6.verification === 'verified', `⑥ 真实 test passed → verified（得 ${s6.verification}）`)
+    const s7 = tr.summarizeToolResult({ status: 'ok', observation: { evidence: [{ kind: 'test', result: 'failed' }] } })
+    assert(s7.verification === 'failed', `⑥ 真实 test failed → failed（得 ${s7.verification}）`)
+    const s8 = tr.summarizeToolResult({ status: 'ok', observation: { evidence: [{ kind: 'test', result: 'skipped' }] } })
+    assert(s8.verification === 'not_run', `⑥ skipped 不得当 pass（得 ${s8.verification}）`)
     // effect 不得从 status 猜
     const s4 = tr.summarizeToolResult({ status: 'ok' })
     assert(s4.effect === 'unknown', `⑥ 未声明 effect 时为 unknown（得 ${s4.effect}）`)
@@ -392,7 +433,7 @@ try {
     let s = tr.summarizeToolResult(realWrite)
     assert(s.effect === 'workspace_write', `⑭ 写路径 effect 取到（得 ${s.effect}）`)
     assert(s.state_commit === 'committed', `⑭ committed:true → state_commit=committed（得 ${s.state_commit}）`)
-    assert(s.verification === 'not_run', '⑭ 写成功不得自动变成 verified')
+    assert(s.verification === 'unknown', '⑭ 写成功不得自动变成 verified；无证据时为 unknown')
 
     // committed:false → not_attempted（不能用 committed 一词冒充成功）
     s = tr.summarizeToolResult({ observation: { effect: 'workspace_write', committed: false } })
@@ -424,9 +465,9 @@ try {
 
     // readback_verified 在 observation 层也要认到
     s = tr.summarizeToolResult({ observation: { readback_verified: true, effect: 'workspace_write' } })
-    assert(s.verification === 'verified', `⑭ observation.readback_verified=true → verified（得 ${s.verification}）`)
+    assert(s.verification === 'unknown' && s.readback === 'matched', `⑭ observation.readback_verified=true → readback=matched / verification=unknown（得 ${s.readback}/${s.verification}）`)
     s = tr.summarizeToolResult({ observation: { readback_verified: false } })
-    assert(s.verification === 'failed', `⑭ observation.readback_verified=false → failed（得 ${s.verification}）`)
+    assert(s.verification === 'unknown' && s.readback === 'not_attempted', `⑭ observation.readback_verified=false → not_attempted（得 ${s.readback}/${s.verification}）`)
   }
 
   // ── ⑮ dropped 必须是真计数，不能是恒 0 的死字段 ──
@@ -553,6 +594,7 @@ try {
       assert(st && st.session && st.session !== null, `⑯ 有会话变量缺失时 session 不得为 null（得 ${st && st.session}）`)
       assert(st && fi && st.session === fi.session, '⑯ 同一调用链的 started/finished 会话一致')
       assert(st && /^sess-[0-9a-f]{8}$/.test(String(st.session)), `⑯ 兜底会话形态 sess-xxxxxxxx（得 ${st && st.session}）`)
+      assert(st && st.session_source === 'process', `⑯ 兜底会话来源标 process（得 ${st && st.session_source}）`)
 
       // ④ 同一进程重复加载模块，session 不得变（R16n 修正）
       // 旧实现用「模块加载时刻」当进程启动时刻，于是模块被重新加载时

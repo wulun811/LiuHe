@@ -3,6 +3,7 @@
 import { join } from 'node:path'
 import { existsSync } from 'node:fs'
 import { isConstantName } from '../misuse-helpers.js'
+import { initWorkspaceGuarded } from '../entry-shared.js'
 
 function detectMisuse(symbol) {
   if (!symbol) return null
@@ -38,7 +39,8 @@ export async function handle(args, context) {
   }
 
   // 初始化 workspace 数据库
-  await codeIndexService.initWorkspace(workspaceDir)
+  const initFail = await initWorkspaceGuarded(codeIndexService, workspaceDir)
+  if (initFail) return initFail
 
   const symbol = args?.symbol || ''
   if (args?.symbol != null && !['string', 'number'].includes(typeof args.symbol)) {

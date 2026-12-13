@@ -359,9 +359,24 @@ function _daemonReady() {
   })
 }
 
-async function _startProcess() {
+// 重启锁是不是本进程自己持有的（_restartProcess 写的是 JSON {pid, ts}）。
+// 注意同一文件也是 mcp-server 的 spawn 锁（纯文本 "pid ts"）——那不是「本进程的重启锁」：
+// 启动期同一进程拿着 spawn 锁时，_startProcess 必须照旧等 socket，不能再 spawn 一个 daemon。
+export function _restartLockIsMine(lockPath = RESTART_LOCK) {
+  try {
+    const raw = readFileSync(lockPath, 'utf-8').trim()
+    let parsed = null
+    try { parsed = JSON.parse(raw) } catch { return false }
+    return !!parsed && parsed.pid === process.pid
+  } catch { return false }
+}
+
+async function _startProcess(opts = {}) {
   const now = Date.now()
-  if (now - _lastRestartTime < RESTART_COOLDOWN_MS) return false
+  // opts.ignoreCooldown：协调重启（_restartProcess）已确认 daemon 死活且持有跨会话锁，
+  // 冷却期（防「二进制坏了还反复拉起」）由 MAX_RESTART_ATTEMPTS 兜底——否则 daemon 刚起就被杀时
+  // 重启被冷却期挡下，落进 60s half-open（2026-12-01 实测 kill -9 后 68.4s 才恢复）。
+  if (opts.ignoreCooldown !== true && now - _lastRestartTime < RESTART_COOLDOWN_MS) return false
   // 尝试计数时间衰减：RESTART_ATTEMPTS_DECAY_MS 无尝试后清零（A3：旧实现 3 次失败后进程存活期内永不重试）
   if (now - _lastRestartTime > RESTART_ATTEMPTS_DECAY_MS) _restartAttempts = 0
   if (_restartAttempts >= MAX_RESTART_ATTEMPTS) {
@@ -373,7 +388,9 @@ async function _startProcess() {
   try { mkdirSync(dirname(RESTART_LOCK), { recursive: true }) } catch {}
   try {
     const st = statSync(RESTART_LOCK)
-    if (Date.now() - st.mtimeMs < RESTART_LOCK_STALE_MS) {
+    // 锁是本进程自己刚拿的（_restartProcess → _startProcess）：那不是「别人在重启」，等的是永远
+    // 不会出现的 socket。继续往下走，锁由调用方在 finally 里释放。
+    if (Date.now() - st.mtimeMs < RESTART_LOCK_STALE_MS && !_restartLockIsMine()) {
       _core?.log('info', '[parse-client] restart already in progress, waiting for socket')
       for (let i = 0; i < 30; i++) {
         await new Promise(r => setTimeout(r, 200))
@@ -529,7 +546,7 @@ async function _restartProcess() {
         return
       }
       _core?.log('info', `[parse-client] daemon not running on Windows — starting ${BINARY_PATH}`)
-      const ok = await _startProcess()
+      const ok = await _startProcess({ ignoreCooldown: true })
       _circuitOpen = false
       _circuitFailures = 0
       if (ok) {
@@ -591,7 +608,7 @@ async function _restartProcess() {
     if (_childPid && _childPid !== pid) { try { process.kill(_childPid, 'SIGKILL') } catch {} }
     _childPid = null
     try { unlinkSync(SOCKET_PATH) } catch {}
-    const ok = await _startProcess()
+    const ok = await _startProcess({ ignoreCooldown: true })
     if (ok) {
       _circuitOpen = false
       _circuitFailures = 0

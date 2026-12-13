@@ -222,6 +222,17 @@ Prebuilt binaries for Linux x86_64 are committed under
 
 **Platforms:** Linux and macOS use the Unix socket; on **Windows** the daemon listens on TCP `127.0.0.1:31001` (set `MALONG_PORT` to override) — the MCP server probes and auto-starts `malong-parse.exe` on startup, and since 0.6.4 `parse-client` also restarts it if it dies mid-session, so no manual launch is needed. Set `MALONG_SOCKET` to override the Unix socket path.
 
+**Daemon lifecycle** (malong-parse 0.3.40+): launchers (`mcp-server.js`, `parse-client.js`) only *start* the daemon on demand and never kill it — the daemon owns its own exit.
+
+| Daemon | Default | Exits when |
+| --- | --- | --- |
+| Default socket (no `MALONG_SOCKET`) | one shared, persistent service per user — unchanged | on `SIGTERM`, or when its socket path is removed / taken over |
+| Private socket (`MALONG_SOCKET` set — tests, per-session sandboxes) | ephemeral | the last connection has been closed for `MALONG_PARSE_IDLE_EXIT_SECS` (default 10s); or immediately when the process that launched it is gone and nothing is connected (Linux: `PR_SET_PDEATHSIG`; macOS relies on the idle timeout) |
+
+In both modes a daemon exits by itself once its socket path is deleted or another instance has taken the path over, so an unreachable orphan cannot outlive its socket. Only one instance ever serves a socket path: a starter takes an `flock` on `{socket}.lock`, probes the listener and exits if someone is already serving — it never unlinks a live listener. On exit it removes only its own socket / pid files. `health` exposes the live facts under `parser_identity.daemon.lifecycle` (`mode`, `idle_exit_secs`, `active_connections`, `owner_pid`, `owner_dead`).
+
+> Before 0.3.40 a daemon never exited on its own, so every session with its own `MALONG_SOCKET` left a permanent process behind (114 daemons / 2816 threads on one host). To keep a daemon on a custom socket alive permanently (service manager, warm cache), set `MALONG_PARSE_IDLE_EXIT_SECS=0`.
+
 ### Install the toolset
 
 ```bash
@@ -264,16 +275,40 @@ All optional — sensible defaults apply when unset.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
+| `MALONG_INDEX_BACKEND` | unset (auto) | Index DB backend. `sqljs` = force the WASM backend (plain fs read/write only; no WAL/mmap/file locking; slower — the escape hatch when native SQLite reports `disk I/O error`); `better-sqlite3` = force native (fail loudly instead of silently degrading). |
+| `MALONG_INDEX_SQLITE_PROFILE` | unset (auto) | Pragma profile for the native backend. `compat` = rollback journal + no mmap + in-memory temp tables (fallback when WAL is unusable on a volume/AV setup); `auto` = try WAL, fall back with a warning. |
 | `MALONG_STATE_DIR` | `~/.config/malong` | Root of MCP state since 0.5.0: workspace indexes (`workspaces/<hash>/code-index.db`) plus usage / feedback / edit-stats. Legacy per-repo `data/malong-mcp` (seeded via `--workspace`) is migrated on first launch in an isolated child process (copy→verify→delete; fail-soft, source kept on failure); pre-0.3.37 `~/.config/opencode/` reads still fall back. |
 | `MALONG_SKIP_STATE_MIGRATION` | unset | Set to `1` to skip legacy-state migration at startup (emergency escape; old directory left untouched). |
 | `MALONG_SOCKET` | `/tmp/malong-parse-$(id -u).sock` | Unix socket path to the parse daemon (Linux / macOS). |
 | `MALONG_PORT` | `31001` | TCP port for the parse daemon (Windows). |
 | `MALONG_PARSE_BIN` | npm platform pkg / `~/.local/bin` | Binary used when the client auto-starts the daemon. Resolution order: this env → `@jieai/malong-parse-<os>-<arch>` npm platform package (installed as an optional dependency of `@jieai/dsh-malong-bridge`) → `~/.local/bin/malong-parse` → `malong-parse/target/release` (dev tree). |
+| `MALONG_PARSE_IDLE_EXIT_SECS` | `10` on a private socket, `0` on the default socket | Seconds a daemon stays up after its last client disconnects. `0` = persistent (pre-0.3.40 behaviour). An explicit value applies to both default and custom sockets. Needs malong-parse 0.3.40+; older binaries ignore it. |
 | `MALONG_PARSE_MODE` | rust-service | Parse transport. Only `rust-service` is supported (`builtin` / `shadow` are rejected). |
 | `MALONG_WS_GC_DAYS` | `14` | Days a workspace index cache may sit untouched before `health cleanup` prunes it; `0` disables. |
 | `MALONG_INTERFACE` | `graph` | Tool tier. Default (unset) = the **Six-He line** (13 tools: `code_task`/`code_read`/`code_status`/`code_query` + 8 stateful entries + `edit_transaction`). `classic` = the full 44-tool catalog; `diagnostic` = 18 (Six-He line + 5 analyzers). |
 | `MALONG_ENTRY_STATE` | on | The state layer (S1–S5 task state machine + ADR-018 `invoke_capability`) is allowed by default; set `0` for the read-only 5-tool tier. |
 | `MALONG_PYTHON` | unset | Explicit interpreter for Python test runs (`test_bridge` / `verify_pipeline`); overrides the auto-detected project venv (`.venv`/`venv`/`env` next to the project root). |
+
+### Troubleshooting the index DB (`index_failed` / `reindex threw: disk I/O error`)
+
+When `workspaces/<hash>/code-index.db` cannot be written, every index-dependent tool fails. The Windows SQLite VFS reports write/delete/lock failures as one generic `disk I/O error`, which is not enough to locate the cause. Run the doctor first (from the malong package root):
+
+```bash
+node index-doctor.mjs --workspace <project dir>
+```
+
+It prints: backend and SQLite version, state/index dirs and DB path, the state of `code-index.db`/`-wal`/`-shm`, a directory writability probe (with errno), staged operations (open / journal_mode / integrity_check / transactional write) with extended error codes, and a verdict with suggestions.
+
+Common fixes:
+
+- **Directory not writable / ACL / AV controlled-folder protection**: fix permissions on the path the doctor prints, or point `MALONG_STATE_DIR` at a known-writable location.
+- **Native SQLite cannot do file I/O** (WAL/mmap/shared memory restricted): try `MALONG_INDEX_SQLITE_PROFILE=compat` first; if that still fails, use `MALONG_INDEX_BACKEND=sqljs` (WASM backend, plain fs read/write; slower but it can build the index).
+- **The compat profile was chosen automatically** (marker `code-index.db.sqlite-profile` next to the DB): the DB is opened with `journal=DELETE` / `mmap=0` / `temp=MEMORY`, and later sessions do not retry WAL. After the host/volume/AV cause is fixed, close other malong sessions on that workspace, run `node index-doctor.mjs --workspace <project dir> --reset-profile`, then `reindex` to try WAL again. `--repair` also clears the marker (a rebuilt DB starts from scratch).
+- **`Index DB busy (reconcile)`** — another malong session is writing the same index DB (usually a `reindex` in progress). Opening a DB already retries with short busy timeouts (1.2s / 1.2s / 3s) before giving up; this error means the write lock was still held after that. Wait for the other session's reindex to finish and retry the call — do not delete the DB.
+- **The DB is genuinely corrupt** (`SQLITE_NOTADB` / `integrity_check` fails): `node index-doctor.mjs --workspace <project dir> --repair` moves `code-index.db` plus `-wal`/`-shm`/`-journal` aside as `.corrupt-<ts>*` (all-or-nothing), then re-run `reindex`.
+- **Another session still holds the same DB**: close other malong sessions and retry (a rebuild aborts explicitly when a companion file cannot be moved, instead of leaving a half-moved state).
+
+Newer versions include `stage=…; db=…; code=SQLITE_…; files=…; dir_writable=…` in the error text itself — paste that line into a bug report.
 
 ### Suppressing security false positives
 
@@ -296,6 +331,10 @@ Suppressed findings are dropped from the score but counted in the summary's `sup
 ### Journal auto-cleanup
 
 Every safe write (`write_symbol` / `write_symbols` / `edit_batch`) leaves an undo journal under `.malong/journal/`. Terminal transactions (`committed` / `rolled_back` / `abandoned` / `failed`) older than a TTL (default **24h**, configurable) are pruned automatically — throttled to at most one scan per hour per workspace, so it costs nothing. In-flight (`created` / `staged`) and `needs_review` (external change awaiting human review) journals are **never** auto-deleted. This only ever touches the tool's own rollback backups — never your source files.
+
+### Long-running commands and process lifetime
+
+`code_check` / `verify_pipeline` / `run_test` and the other execution tools spawn project commands through a small supervisor process (Unix). If the MCP server goes away for any reason — session closed, host restart, OOM kill — the command's whole process group is terminated (SIGTERM, then SIGKILL after 3s), so `npm test` / `pytest` / `docker` runs never keep burning CPU as orphans. If the supervisor itself is killed, the still-running server closes the group immediately; if the server is gone too, the next malong process sweeps the leftover group at startup (Linux; `/proc` start time is checked, so a recycled PID is never touched). The cost is one extra short-lived `node` process per command (~0.1–0.2s). Windows has no parent-death signal: the tree is killed on timeout and on graceful server exit; a hard kill of the server cannot be intercepted.
 
 ### Using with Claude Code
 

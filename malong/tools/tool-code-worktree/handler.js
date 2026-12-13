@@ -24,7 +24,7 @@ export async function handle(args, context) {
   }
   const task = getTask(workspaceDir, task_id)
   if (!task) return unknownTaskError(workspaceDir, task_id)
-  if (task.workspace_dir !== workspaceDir) return makeError('task_workspace_mismatch', `task ${task_id} belongs to a different workspace_dir`)
+  if (task.workspace_dir !== workspaceDir) return makeError('task_workspace_mismatch', `task ${task_id} belongs to workspace_dir ${task.workspace_dir}, not ${workspaceDir}`, 'Retry with top-level workspace_dir="' + task.workspace_dir + '" — that is the workspace this task_id belongs to (searched: "' + workspaceDir + '").')
   const ver = ensureTaskVersion(task)
   if (!ver.ok) return makeError('task_version_unsupported', `task ${task_id} ${ver.message}`, 'Upgrade the server or start a new task with code_task.')
   if (args?.expected_state_revision != null && args.expected_state_revision !== task.revision) {

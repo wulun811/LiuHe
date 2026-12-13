@@ -9,7 +9,7 @@
     "properties": {
       "workspace_dir": { "type": "string", "description": "Root (abs); top-level boundary." },
       "name": { "type": "string", "description": "Exact original tool name (see code_query mode=capabilities)." },
-      "args": { "type": "object", "description": "Original tool arguments per its schema; nested workspace_dir/task_id are ignored." },
+      "args": { "type": "object", "description": "Original tool arguments per its schema; nested workspace_dir/task_id cannot override top-level ones (promoted only when top level absent)." },
       "task_id": { "type": "string", "description": "Optional task to associate (must belong to workspace_dir)." },
       "request_id": { "type": "string", "description": "Optional idempotency key consumed by the outlet for side-effect calls: same id + same payload → deduplicated replay (no re-execution); different payload → request_conflict." }
     },

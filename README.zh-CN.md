@@ -215,6 +215,17 @@ Linux x86_64 预编译二进制已随仓库提交在
 
 **平台说明：** Linux/macOS 走 Unix socket；**Windows** 上 daemon 监听 TCP `127.0.0.1:31001`（可用 `MALONG_PORT` 覆盖）——MCP 服务启动时会自动探测并拉起 `malong-parse.exe`，无需手动启动；单独使用 parse-client API（非 MCP 场景）时仍需手动启动。Unix socket 路径可用 `MALONG_SOCKET` 覆盖。
 
+**daemon 生命周期**（malong-parse 0.3.40+）：启动器（`mcp-server.js` / `parse-client.js`）只负责按需拉起，从不负责杀——退不退由 daemon 自己定。
+
+| daemon | 默认 | 何时退出 |
+| --- | --- | --- |
+| 默认 socket（未设 `MALONG_SOCKET`） | 每用户一个共享的常驻服务，行为不变 | 收到 `SIGTERM`，或 socket 路径被删 / 被顶替 |
+| 私有 socket（设了 `MALONG_SOCKET`——测试、按会话隔离的沙箱） | 随用随退 | 最后一个连接断开并持续空闲 `MALONG_PARSE_IDLE_EXIT_SECS`（默认 10s）；或启动它的进程已消失且没有连接在用（Linux：`PR_SET_PDEATHSIG`；macOS 靠空闲超时兜底） |
+
+两种模式下，socket 路径被删或被别的实例顶替时 daemon 都会自退，不可达的孤儿不会比它的 socket 活得更久。同一个 socket 路径恒只有一个实例：启动者先对 `{socket}.lock` 取 `flock`、再试连，发现已有人在服务就自己退出，绝不 unlink 活着的 listener；退出时只删属于自己的 socket / pid 文件。`health` 的 `parser_identity.daemon.lifecycle` 如实报出 `mode` / `idle_exit_secs` / `active_connections` / `owner_pid` / `owner_dead`。
+
+> 0.3.40 之前 daemon 永不自行退出，每个自带 `MALONG_SOCKET` 的会话都会留下一个常驻进程（宿主侧实测 114 个 / 2816 线程）。想在自定义 socket 上保留常驻 daemon（服务管理器托管、保温缓存），设 `MALONG_PARSE_IDLE_EXIT_SECS=0`。
+
 ### 安装工具集
 
 ```bash
@@ -257,16 +268,40 @@ opencode V2 的配置形状、工具可见性（`codemode`）与排障清单见 
 
 | 变量 | 默认 | 用途 |
 | --- | --- | --- |
+| `MALONG_INDEX_BACKEND` | 未设（auto） | 索引库后端。`sqljs` = 强制 WASM 后端（只走普通 fs 读写，不用 WAL/mmap/文件锁；慢一些，是原生 SQLite 报 `disk I/O error` 时的逃生口）；`better-sqlite3` = 强制原生（不可用时报错，不静默降级）。 |
+| `MALONG_INDEX_SQLITE_PROFILE` | 未设（auto） | 原生后端的 pragma 档。`compat` = 回滚日志 + 不 mmap + 内存临时表（WAL 在个别卷/杀软环境不可用时的降级）；`auto` = 先 WAL，失败自动降级并告警。 |
 | `MALONG_STATE_DIR` | `~/.config/malong` | 0.5.0 起为 MCP 状态根：工作区索引（`workspaces/<hash>/code-index.db`）+ 用量 / 反馈 / 编辑统计。旧 repo 相对 `data/malong-mcp`（经 `--workspace` 播种）首启迁入——隔离子进程 copy→verify→delete，失败 fail-soft 保留源目录；0.3.37 之前的 `~/.config/opencode/` 读取仍回退。 |
 | `MALONG_SKIP_STATE_MIGRATION` | 未设 | 设为 `1` 跳过启动时旧状态迁移（应急逃生；旧目录原样不动）。 |
 | `MALONG_SOCKET` | `/tmp/malong-parse-$(id -u).sock` | 解析 daemon 的 Unix socket 路径（Linux / macOS）。 |
 | `MALONG_PORT` | `31001` | 解析 daemon 的 TCP 端口（Windows）。 |
 | `MALONG_PARSE_BIN` | npm 平台包 / `~/.local/bin` | 客户端自动拉起 daemon 时用的二进制。解析顺序：本 env → `@jieai/malong-parse-<os>-<arch>` npm 平台包（`@jieai/dsh-malong-bridge` 的 optionalDependencies 按平台自动拉取）→ `~/.local/bin/malong-parse` → `malong-parse/target/release`（开发树）。 |
+| `MALONG_PARSE_IDLE_EXIT_SECS` | 私有 socket 为 `10`，默认 socket 为 `0` | 最后一个客户端断开后 daemon 还保留多少秒。`0` = 常驻（0.3.40 之前的行为）。显式设置对默认 socket 和自定义 socket 都生效。需要 malong-parse 0.3.40+，旧二进制忽略。 |
 | `MALONG_PARSE_MODE` | rust-service | 解析传输方式。仅支持 `rust-service`（`builtin` / `shadow` 会被拒绝）。 |
 | `MALONG_WS_GC_DAYS` | `14` | 工作区索引缓存闲置多少天后由 `health cleanup` 清理；`0` 禁用。 |
 | `MALONG_INTERFACE` | `graph` | 工具档位。默认（未设）= **六合线**（13 个工具：`code_task`/`code_read`/`code_status`/`code_query` + 8 个状态化入口 + `edit_transaction`）；`classic` = 经典全量 44；`diagnostic` = 18（六合线 + 5 个分析器）。 |
 | `MALONG_ENTRY_STATE` | 默认开 | 状态层（S1–S5 任务状态机 + ADR-018 `invoke_capability`）默认放行；设为 `0` 则退回只读 5 工具档。 |
 | `MALONG_PYTHON` | 未设 | Python 测试（`test_bridge` / `verify_pipeline`）的显式解释器；优先于自动探测到的项目 venv（项目根旁的 `.venv`/`venv`/`env`）。 |
+
+### 索引库故障排查（`index_failed` / `reindex threw: disk I/O error`）
+
+`workspaces/<hash>/code-index.db` 写不进去时，所有依赖索引的工具都会失败。Windows 的 SQLite VFS 会把写/删除/加锁失败统一报成 `disk I/O error`——单看这句话无法定位，先跑体检（在 malong 包根目录）：
+
+```bash
+node index-doctor.mjs --workspace <项目目录>
+```
+
+它会打印：后端与 SQLite 版本、状态目录/索引目录/库路径、`code-index.db`/`-wal`/`-shm` 的状态、目录可写探针（带 errno）、分阶段操作（open / journal_mode / integrity_check / 事务写）的扩展错误码，以及结论与建议。
+
+常见处置：
+
+- **目录不可写 / ACL / 杀软受控文件夹**：按体检输出的路径修权限，或把 `MALONG_STATE_DIR` 指到一个确定可写的位置。
+- **原生 SQLite 的文件 I/O 不可用**（WAL/mmap/共享内存受限）：先试 `MALONG_INDEX_SQLITE_PROFILE=compat`；不行再退 `MALONG_INDEX_BACKEND=sqljs`（WASM 后端，只走普通 fs 读写，慢一些但能建索引）。
+- **兼容档是自动选的**（库旁的标记文件 `code-index.db.sqlite-profile`）：该工作区按 `journal=DELETE` / `mmap=0` / `temp=MEMORY` 打开，之后的会话不再反复试 WAL。主机/卷/杀软问题修好后，先关掉同一工作区的其它 malong 会话，跑 `node index-doctor.mjs --workspace <项目目录> --reset-profile`，再 `reindex` 才会重新尝试 WAL；`--repair` 重建新库时标记也会一并作废。
+- **`Index DB busy (reconcile)`**：同一工作区的另一个 malong 会话正在写这个索引库（通常是在 reindex）。开库会按 1.2s / 1.2s / 3s 三轮短等重试，仍拿不到写锁才报这个错——等对方的 reindex 跑完再重试即可，不要删库。
+- **库确实损坏**（`SQLITE_NOTADB` / `integrity_check` 失败）：`node index-doctor.mjs --workspace <项目目录> --repair`（把 `code-index.db` 与 `-wal`/`-shm`/`-journal` 整体搬成 `.corrupt-<ts>*`，全有或全无），然后重新 `reindex`。
+- **另一个会话还开着同一个库**：先关掉其它 malong 会话再重试（重建时搬不动伴生文件会显式中止，不会留下半搬现场）。
+
+新版本的错误信息本身会带上 `stage=…; db=…; code=SQLITE_…; files=…; dir_writable=…`，可直接把这句话贴进工单。
 
 ### 抑制 security 误报
 
@@ -289,6 +324,10 @@ const id = crypto.createHash('md5').update(p).digest('hex') // malong-ignore: �
 ### Journal 自动清理
 
 每次安全写（`write_symbol` / `write_symbols` / `edit_batch`）都会在 `.malong/journal/` 留一份 undo journal。终态事务（`committed` / `rolled_back` / `abandoned` / `failed`）超过 TTL（默认 **24h**，可配置）会被自动清扫——每 workspace 每小时最多实扫一次，节流到几乎零开销。在途（`created` / `staged`）与 `needs_review`（检测到外部改动、待人工核对）的 journal **永不**自动删。这里只动工具自己的回滚备份——绝不碰你的源文件。
+
+### 长命令与进程生命周期
+
+`code_check` / `verify_pipeline` / `run_test` 等执行类工具通过一个小监督进程拉起项目命令（Unix）。MCP 进程无论因何消失——会话结束、宿主重启、OOM kill——命令的整个进程组都会随之终止（SIGTERM，3s 后 SIGKILL），`npm test` / `pytest` / `docker` 不会变成无主进程继续烧 CPU。监督进程自己被杀时，还活着的服务端会立即收掉该组；服务端也没了呢？下一个 malong 进程启动时会清扫遗留的无主组（Linux；核对 `/proc` 启动时间，pid 被复用也绝不会误杀）。代价是每条命令多一个短命的 `node` 进程（约 0.1–0.2s）。Windows 没有父死信号：超时与服务端优雅退出时会杀进程树，服务端被强杀则无法拦截。
 
 ### 在 Claude Code 中使用
 

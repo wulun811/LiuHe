@@ -1,5 +1,8 @@
-import { extname, sep, resolve } from 'node:path'
-import { existsSync, readFileSync } from 'node:fs'
+import { extname, sep, resolve, join } from 'node:path'
+import { existsSync, readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { tmpdir } from 'node:os'
+import { validateSyntax } from '../../write-runtime.js'
 
 function detectIndentStyle(content) {
   const lines = content.split('\n')
@@ -179,8 +182,33 @@ function checkSymbolRefs(newContent, ext, codeIndexService) {
   return errors.slice(0, 10)
 }
 
+// 复验 P1→P2：tree-sitter 容错恢复会把缺右操作数的表达式补成合法节点（实测 daemon has_errors:false），
+// 只靠 daemon 对表达式级错误假阴性。JS 家族(.js/.mjs/.cjs)再加一层 node --check 严格语法检查
+// （临时文件，含 import/export 时按 .mjs 判 ESM）。
+function nodeCheckSyntax(source, ext) {
+  return new Promise((res) => {
+    let dir = null
+    try {
+      const isEsm = ext === '.mjs' || /^\s*(import|export)\b/m.test(source)
+      dir = mkdtempSync(join(tmpdir(), 'malong-validate-'))
+      const f = join(dir, isEsm ? 'check.mjs' : 'check.js')
+      writeFileSync(f, source, 'utf-8')
+      execFile(process.execPath, ['--check', f], { timeout: 15000 }, (err, stdout, stderr) => {
+        try { rmSync(dir, { recursive: true, force: true }) } catch {}
+        if (!err) return res({ status: 'pass', engine: 'node --check' })
+        const text = String(stderr || stdout || '')
+        const msg = text.split('\n').find(l => /SyntaxError/.test(l)) || String(err.message || 'syntax error')
+        res({ status: 'fail', engine: 'node --check', errors: [{ message: msg.trim(), severity: 'error' }] })
+      })
+    } catch (e) {
+      try { if (dir) rmSync(dir, { recursive: true, force: true }) } catch {}
+      res({ status: 'skip', reason: 'node --check unavailable: ' + (e?.message || String(e)) })
+    }
+  })
+}
+
 export async function handle(args, context) {
-  const { codeIndexService } = context
+  const { codeIndexService, langParserService } = context
   const workspaceDir = args?.workspace_dir
 
   if (!workspaceDir) {
@@ -212,10 +240,29 @@ export async function handle(args, context) {
 
   const checks = {}
 
-  const syntaxErrors = checkSyntaxBasic(newContent, ext)
-  checks.syntax = {
-    status: syntaxErrors.length === 0 ? 'pass' : 'fail',
-    errors: syntaxErrors.length > 0 ? syntaxErrors : undefined,
+  // DSH 体检 P1：旧 'syntax' 只是括号配平（checkSyntaxBasic），语法非法但括号平衡时假阴性
+  // （valid:true）。现在与写路径同源：syntax = 真 parser（validateSyntax，parser 不可用时
+  // skip 并写明原因，不冒充 pass）；配平单列 bracket_balance。
+  const bracketErrors = checkSyntaxBasic(newContent, ext)
+  checks.bracket_balance = {
+    status: bracketErrors.length === 0 ? 'pass' : 'fail',
+    errors: bracketErrors.length > 0 ? bracketErrors : undefined,
+  }
+  const syn = await validateSyntax(langParserService || null, newContent, ext, file)
+  checks.syntax = syn.status === 'pass' ? { status: 'pass' }
+    : syn.status === 'fail' ? { status: 'fail', errors: (syn.errors || ['syntax errors detected by parser']).map(m => ({ message: String(m), severity: 'error' })) }
+    : { status: 'skip', reason: syn.reason || 'langParser unavailable' }
+  // 复验 P1→P2：daemon 通过 ≠ 语法合法（容错恢复实测放过缺右操作数的表达式）。
+  // JS 家族再过一层 node --check；JSX 形态跳过该层（node --check 不认 JSX，只剩 daemon）。
+  let strictEngine = null
+  if (checks.syntax.status === 'pass' && ['.js', '.mjs', '.cjs'].includes(ext)) {
+    const looksJsx = /<\/[A-Za-z][\w.]*>/.test(newContent) || /<[A-Z][A-Za-z0-9_.]*[\s/>]/.test(newContent)
+    if (!looksJsx) {
+      const strict = await nodeCheckSyntax(newContent, ext)
+      if (strict.status === 'fail') checks.syntax = { status: 'fail', engine: strict.engine, errors: strict.errors }
+      else if (strict.status === 'pass') strictEngine = strict.engine
+      else checks.syntax = { ...checks.syntax, strict_skip_reason: strict.reason }
+    }
   }
 
   if (originalContent) {
@@ -236,16 +283,20 @@ export async function handle(args, context) {
     errors: symbolErrors.length > 0 ? symbolErrors : undefined,
   }
 
-  const errorCount = [checks.syntax, checks.indentation, checks.symbol_references]
+  const errorCount = [checks.syntax, checks.bracket_balance, checks.indentation, checks.symbol_references]
     .reduce((n, c) => n + (c.errors?.filter(e => e.severity === 'error').length || 0), 0)
-  const warnCount = [checks.syntax, checks.indentation, checks.symbol_references]
+  const warnCount = [checks.syntax, checks.bracket_balance, checks.indentation, checks.symbol_references]
     .reduce((n, c) => n + (c.errors?.filter(e => e.severity !== 'error').length || 0), 0)
 
   let nextStep = null
-  if (errorCount === 0) {
-    nextStep = `Validation passed. Apply with edit_transaction.`
+  if (errorCount === 0 && checks.syntax.status === 'pass') {
+    nextStep = strictEngine
+      ? 'Validation passed (' + strictEngine + ' syntax + bracket balance). Apply with edit_transaction.'
+      : 'Validation passed (tree-sitter parse + bracket balance; tree-sitter is error-recovering — expression-level gaps may pass, runtime checks remain the authority). Apply with edit_transaction.'
+  } else if (errorCount === 0) {
+    nextStep = 'Bracket/indentation checks passed; syntax NOT verified (parser unavailable: ' + (checks.syntax.reason || 'skip') + '). Do not treat this as a syntax pass — apply via edit_transaction (the write path re-validates with the parser) or start the parser and re-validate.'
   } else {
-    nextStep = `Fix the errors above, then re-validate.`
+    nextStep = 'Fix the errors above, then re-validate.'
   }
 
   return {

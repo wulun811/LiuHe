@@ -19,13 +19,13 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import os from 'node:os'
 import net from 'node:net'
 
 const argv = process.argv.slice(2)
 const arg = (k, d) => { const i = argv.indexOf(k); return i >= 0 && argv[i + 1] ? argv[i + 1] : d }
-const TGZ = arg('--tgz')
+const TGZ = arg('--tgz') ? resolve(arg('--tgz')) : null
 const PARSE_BIN = arg('--parse-bin')
 const AS_JSON = argv.includes('--json')
 const TIMEOUT_S = Number(arg('--timeout', '180'))

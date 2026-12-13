@@ -23,21 +23,89 @@ export const ErrorCodes = {
   INTERNAL: 'INTERNAL',
 }
 
+// 第三参有两种合法写法：对象（任意附加字段）与字符串（一句 suggestion）。仓内 119 处调用传的是字符串——
+// 旧实现直接 spread：建议整条丢失，还回给调用方「0..n 每个字符一个键」的垃圾（2026-12-01 自查实测）。
 export function makeError(code, message, extra = {}) {
-  return { error_code: code, error: code.toLowerCase(), message, ...extra }
+  const fields = typeof extra === 'string'
+    ? (extra ? { suggestion: extra } : {})
+    : (extra && typeof extra === 'object' && !Array.isArray(extra) ? extra : {})
+  return { error_code: code, error: code.toLowerCase(), message, ...fields }
 }
 
+// 受保护段分两级（2026-12-13 用户反馈：保护不该等于硬拒绝）：
+// · confirmable=true：依赖/生成物（node_modules/venv/__pycache__）与秘密配置（.env/*.pem/*.key）。
+//   这类路径「手滑误改」要拦、但真要改要放行：写入口第一次命中返回 PATH_BLOCKED + confirm_required，
+//   调用方显式带 allow_protected_path=true 重试同一次写即放行（沿用 allow_unsafe_no_base 的 boolean 确认口径）。
+//   读入口不传该参数 → 读保护段仍硬拦（尤其秘密文件不进上下文）。
+// · confirmable=false：.git 内部与工具自身状态（.malong/.ai-transactions）——经编辑工具写它们只会
+//   损坏仓库/事务与索引自洽性，确认也不开：.git 走 git 命令，工具状态走工具自身动作。
 const DENY_PATTERNS = [
-  { pattern: /(^|[\/\\])\.git([\/\\]|$)/i, name: '.git' },
-  { pattern: /(^|[\/\\])\.env(\.|$)/i, name: '.env' }, // P2-C3：大小写变体（.ENV / .Env）同样拦截
-  { pattern: /\.pem$/i, name: '.pem' },
-  { pattern: /\.key$/i, name: '.key' },
-  { pattern: /(^|[\/\\])node_modules([\/\\]|$)/, name: 'node_modules' },
-  { pattern: /(^|[\/\\])(\.?venv)([\/\\]|$)/i, name: 'venv' },
-  { pattern: /(^|[\/\\])__pycache__([\/\\]|$)/i, name: '__pycache__' },
-  { pattern: /(^|[\/\\])\.ai-transactions([\/\\]|$)/, name: '.ai-transactions' },
-  { pattern: /(^|[\/\\])\.malong([\/\\]|$)/, name: '.malong' }, // R17-5：与 .ai-transactions 对称
+  { pattern: /(^|[\/\\])\.git([\/\\]|$)/i, name: '.git', confirmable: false },
+  // 0.7.3 复验 P1：env 模板（.env.example/.sample/.template/.dist）不是秘密——须排在 .env 通配之前：
+  // 可读（read 入口带 forRead 时放行），写仍 confirmable。真实 .env/.env.local/.env.production 不受影响。
+  { pattern: /(^|[\/\\])\.env(\.[\w-]+)*\.(example|sample|template|dist)([\/\\]|$)/i, name: '.env', confirmable: true, template: true }, // 0.7.4 复验 P3-3：允许中间段（.env.local.example / .env.prod.sample）
+  { pattern: /(^|[\/\\])\.env(\.|$)/i, name: '.env', confirmable: true }, // P2-C3：大小写变体（.ENV / .Env）同样拦截
+  { pattern: /\.pem$/i, name: '.pem', confirmable: true },
+  { pattern: /\.key$/i, name: '.key', confirmable: true },
+  { pattern: /(^|[\/\\])node_modules([\/\\]|$)/, name: 'node_modules', confirmable: true },
+  { pattern: /(^|[\/\\])(\.?venv)([\/\\]|$)/i, name: 'venv', confirmable: true },
+  { pattern: /(^|[\/\\])__pycache__([\/\\]|$)/i, name: '__pycache__', confirmable: true },
+  { pattern: /(^|[\/\\])\.ai-transactions([\/\\]|$)/, name: '.ai-transactions', confirmable: false },
+  { pattern: /(^|[\/\\])\.malong([\/\\]|$)/, name: '.malong', confirmable: false }, // R17-5：与 .ai-transactions 对称
 ]
+
+// 受保护且不可读：confirmable 写可确认、但读入口硬拦（模板除外——模板可读）。
+// NO_BASE 指引专用：这类文件走 code_read 拿不到 read_ref，指引必须直接给双 opt-out 而不是死路。
+export function protectedUnreadableSegment(filePath) {
+  const hit = findProtectedSegment(filePath)
+  if (!hit || hit.template) return null
+  return hit
+}
+
+// 纯谓词：命中的受保护段 {name, confirmable, template?}，无命中返回 null（绝对路径在工作区内的相对段同样适用）
+export function findProtectedSegment(filePath) {
+  for (const { pattern, name, confirmable, template } of DENY_PATTERNS) {
+    if (pattern.test(String(filePath))) return { name, confirmable: confirmable === true, ...(template ? { template: true } : {}) }
+  }
+  return null
+}
+
+function protectedPathBlocked(hit, filePath, opts = {}) {
+  const forRead = opts?.forRead === true
+  // 0.7.3 复验 P1：读被拦时不能用写口吻（reading entrypoints 没有 allow_protected_path、也不该假装有）；
+  // 模板文件则明说可读、写需确认，两条出口都点名。
+  let detail
+  if (!hit.confirmable) {
+    detail = `file path contains protected segment "${hit.name}": ${filePath} — never writable through edit tools (VCS internals or malong's own transaction/index state), not even with allow_protected_path=true. Use git commands for .git, or malong's own actions for its state.`
+  } else if (hit.template) {
+    detail = `file path contains protected segment "${hit.name}": ${filePath} — env template (.env.example/.sample/.template/.dist), not a secret. Reading tools (code_read/code_query) may read it; writing it still requires intentional confirmation — retry the same write with allow_protected_path=true.`
+  } else if (forRead) {
+    detail = `file path contains protected segment "${hit.name}": ${filePath} — secret config under "${hit.name}" is not readable through reading tools (secrets must not enter context; reading entrypoints deliberately have no allow_protected_path option). Nothing was read.`
+  } else {
+    detail = `file path contains protected segment "${hit.name}": ${filePath} — protected path; nothing was written. Secret/dependency files under "${hit.name}" are not readable through reading tools, and editing them requires intentional confirmation: retry the same write with allow_protected_path=true.`
+  }
+  return { blocked: true, reason: 'protected_path', detail, segment: hit.name, confirmable: hit.confirmable, ...(hit.template ? { template: true } : {}), ...(forRead ? { for_read: true } : {}) }
+}
+
+// 写入口报错时把受保护段事实放进回执（集中一处，防各调用点白名单漂移）
+export function protectedPathErrorExtra(pathCheck) {
+  const extra = { reason: pathCheck?.reason }
+  if (pathCheck?.reason === 'protected_path') {
+    extra.protected_segment = pathCheck.segment || null
+    extra.confirmable = pathCheck.confirmable === true
+    if (pathCheck.template) extra.template = true
+    if (pathCheck.for_read) {
+      // 读口径：没有可重试的确认参数，别把模型引向不存在的出口（0.7.3 复验 P1）
+      extra.suggestion = 'Secret config files are not readable through reading tools by design (no read option exists); reference .env.example templates or variable names instead of values.'
+    } else if (pathCheck.confirmable) {
+      extra.confirm_required = true
+      extra.suggestion = pathCheck.template
+        ? 'Env template: readable via code_read/code_query without confirmation; to write it, retry the same write with allow_protected_path=true.'
+        : 'Protected path: retry the same write with allow_protected_path=true only if editing this protected location is intentional; otherwise edit the project source instead.'
+    }
+  }
+  return extra
+}
 
 // 15-A（专家 621f6f8 Windows 验收 §4.1）：设备保留名与尾点/尾空格——段级拒绝。
 // Windows 语义：CON/NUL/COM1… 任一段（含带扩展名如 CON.txt）都是设备名；段尾点/空格会被文件系统静默裁剪。
@@ -72,7 +140,10 @@ function windowsUnsafeBlocked(bad, filePath) {
   }
 }
 
-export function validateFilePath(filePath, workspaceDir) {
+export function validateFilePath(filePath, workspaceDir, opts = {}) {
+  const allowProtectedPath = opts?.allowProtectedPath === true || opts?.allow_protected_path === true
+  // forRead：读入口显式标记（guardReadPath/read_symbol 透传）——env 模板可读；秘密段读仍拦（走读口径文案）
+  const forRead = opts?.forRead === true
   if (!filePath || typeof filePath !== 'string') {
     return { blocked: true, reason: 'invalid_path', detail: 'file path is empty or not a string' }
   }
@@ -90,6 +161,13 @@ export function validateFilePath(filePath, workspaceDir) {
           const bad = findWindowsUnsafeSegment(relative(wsResolved, resolved))
           if (bad) return windowsUnsafeBlocked(bad, filePath)
         }
+        // 受保护段对绝对路径同样适用（旧实现工作区内绝对路径直接 ok → 相对被拦、绝对绕过的不对称洞）
+        const hitAbs = findProtectedSegment(relative(wsResolved, resolved))
+        if (hitAbs) {
+          if (hitAbs.template && forRead) return { ok: true, protected_segment: hitAbs.name, template: true }
+          if (allowProtectedPath && hitAbs.confirmable) return { ok: true, protected_segment: hitAbs.name, protected_confirmed: true }
+          return protectedPathBlocked(hitAbs, filePath, opts)
+        }
         return { ok: true }
       }
       return { blocked: true, reason: 'path_traversal', detail: `absolute path outside workspace: ${filePath}` }
@@ -103,10 +181,11 @@ export function validateFilePath(filePath, workspaceDir) {
     return { blocked: true, reason: 'path_traversal', detail: `file path contains "..": ${filePath}` }
   }
 
-  for (const { pattern, name } of DENY_PATTERNS) {
-    if (pattern.test(filePath)) {
-      return { blocked: true, reason: 'protected_path', detail: `file path contains protected segment "${name}": ${filePath}` }
-    }
+  const hit = findProtectedSegment(filePath)
+  if (hit) {
+    if (hit.template && forRead) return { ok: true, protected_segment: hit.name, template: true }
+    if (allowProtectedPath && hit.confirmable) return { ok: true, protected_segment: hit.name, protected_confirmed: true }
+    return protectedPathBlocked(hit, filePath, opts)
   }
   if (windowsPathChecksEnabled()) {
     const bad = findWindowsUnsafeSegment(filePath)

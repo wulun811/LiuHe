@@ -5,6 +5,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 MALONG_ROOT="../../"          # liuhe/malong/
 
+echo "[reprep] stamping build-info.json ..."
+node "$MALONG_ROOT/scripts/stamp-build.mjs"
+
 echo "[reprep] syncing server/ from malong/ ..."
 rm -rf server
 rsync -a \

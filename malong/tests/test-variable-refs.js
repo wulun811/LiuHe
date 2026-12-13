@@ -139,6 +139,7 @@ await svc.initWorkspace(ws)
 
 try { rmSync(ws, { recursive: true, force: true }) } catch {}
 try { rmSync(SOCK, { force: true }) } catch {}
+try { rmSync(`${SOCK}.lock`, { force: true }) } catch {} // 单实例锁文件（malong-parse 0.3.40+）：daemon 退出时有意不删，测试自己收
 try { daemon.kill() } catch {}
 console.log(`== test-variable-refs: ${pass} passed, ${fail} failed ==`)
 process.exit(fail > 0 ? 1 : 0)

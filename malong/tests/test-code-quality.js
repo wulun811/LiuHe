@@ -95,6 +95,16 @@ const ctx = { langParserService, getWorkspaceDir: () => WS }
   assert(osLine && /\bos\b/.test(osLine), `parse-client 导入 node:os（得 ${osLine}）`)
 }
 
+// Tier3：archViolation 带逐条 details（kind/match/line），不只给 rawViolations 计数
+{
+  writeFileSync(join(WS, 'src/arch.js'), 'const a = 1\neval(code)\nconst v = alpha.beta.gamma.delta.epsilon\n')
+  const rArch = await handle({ workspace_dir: WS, file: 'src/arch.js' }, ctx)
+  const det = rArch.dimensions?.archViolation?.details || []
+  assert(rArch.dimensions?.archViolation?.rawViolations >= 2 && det.length >= 2, `Tier3 archViolation details 非空（得 ${JSON.stringify(rArch.dimensions?.archViolation)}）`)
+  assert(det.some(d => d.kind === 'global_api' && d.line === 2), `Tier3 details 含 global_api@2（得 ${JSON.stringify(det)}）`)
+  assert(det.some(d => d.kind === 'deep_member_access' && d.line === 3), `Tier3 details 含 deep_member_access@3（得 ${JSON.stringify(det)}）`)
+}
+
 try { rmSync(WS, { recursive: true, force: true }) } catch {}
 console.log(`== test-code-quality: ${pass} passed, ${fail} failed ==`)
 process.exit(fail > 0 ? 1 : 0)

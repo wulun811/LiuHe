@@ -117,8 +117,11 @@ CREATE TABLE symbols (id INTEGER PRIMARY KEY AUTOINCREMENT, file_id INTEGER NOT 
   const rm = await imp(join(__dirname, '..', 'tools', 'tool-repo-map', 'handler.js'))
   const noWs = await rm.handle({}, {})
   assert(noWs.error === 'missing_parameter', 'repo-map 缺 workspace_dir 返回 missing_parameter')
+  mkdirSync(join(TMP, 'unindexed'), { recursive: true }) // Tier3：未索引语义针对「存在但未建索引」；不存在目录改由 invalid_input 覆盖（见 test-repo-map）
   const notIdx = await rm.handle({ workspace_dir: join(TMP, 'unindexed') }, { getWorkspaceDir: (p) => p, repoMapService: {} })
   assert(notIdx.error === 'workspace_not_indexed', 'repo-map 未索引返回 workspace_not_indexed')
+  const noDir = await rm.handle({ workspace_dir: join(TMP, 'definitely-absent-tier3') }, { getWorkspaceDir: (p) => p, repoMapService: {} })
+  assert(noDir.error === 'invalid_input', 'repo-map 不存在工作区返回 invalid_input（Tier3）')
   const noSvc = await rm.handle({ workspace_dir: WS }, { getWorkspaceDir: (p) => p })
   assert(noSvc.error === 'service_unavailable', 'repo-map 无 service 返回 service_unavailable')
 

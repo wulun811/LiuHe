@@ -357,7 +357,7 @@ async function main() {
         duration_ms: Date.now() - t0,
         delegated: res?.ok === true && res?.delegated === true,
         effects: res?.effects || null,
-        wiring_status: res?.wiring_status || null,
+        wiring_status: res?.invocation_wiring || null,
         hashes: c.hashFile ? { file: c.hashFile, before, after } : undefined,
         result_excerpt: res?._rpcError ? trim(res._rpcError, 250) : trim(res?.result, 250),
       })

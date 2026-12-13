@@ -133,11 +133,25 @@ console.log('\n═══ T5: sandbox_validate ═══')
   const goodContent = 'def foo():\n    return 42\n'
   const r1 = await handle({ workspace_dir: FIXTURES, file: 'src/auth.py', new_content: goodContent }, mockContext)
   assert(r1.valid === true, 'T5: valid content passes')
-  assert(r1.checks.syntax.status === 'pass', 'T5: syntax check passes')
+  assert(r1.checks.bracket_balance?.status === 'pass', 'T5: bracket_balance passes')
+  assert(r1.checks.syntax.status === 'skip', 'T5: 无 parser 时 syntax 如实 skip（不冒充 pass）')
 
   const badContent = 'def foo(:\n    return 42\n'
   const r2 = await handle({ workspace_dir: FIXTURES, file: 'src/auth.py', new_content: badContent }, mockContext)
-  assert(r2.checks.syntax.status === 'fail', 'T5: unclosed paren detected')
+  assert(r2.checks.bracket_balance?.status === 'fail' && r2.valid === false, 'T5: unclosed paren → bracket_balance fail 且 valid:false')
+
+  // DSH 体检 P1：括号平衡但语法非法 → 真 parser 必须判 fail（旧实现只做配平，valid:true 假阴性）
+  const fakeParserCtx = { ...mockContext, langParserService: { hasErrorsAsync: async () => ({ has_errors: true }) } }
+  const rp3 = await handle({ workspace_dir: FIXTURES, file: 'src/auth.py', new_content: goodContent }, fakeParserCtx)
+  assert(rp3.checks.syntax.status === 'fail' && rp3.valid === false, 'T5b: parser.has_errors → syntax fail 且 valid:false（括号平衡也拦）')
+  const okParserCtx = { ...mockContext, langParserService: { hasErrorsAsync: async () => ({ has_errors: false }) } }
+  const rp4 = await handle({ workspace_dir: FIXTURES, file: 'src/auth.py', new_content: goodContent }, okParserCtx)
+  assert(rp4.checks.syntax.status === 'pass' && rp4.valid === true, 'T5b: parser 无错 → syntax pass 且 valid:true')
+  // 复验 P1→P2：daemon 容错恢复放过缺右操作数时，JS 再过 node --check 严格层（实测 has_errors:false）
+  const rp5 = await handle({ workspace_dir: FIXTURES, file: 'src/a.js', new_content: 'export function add(a, b) { return a +; }\n' }, okParserCtx)
+  assert(rp5.valid === false && rp5.checks.syntax.status === 'fail' && rp5.checks.syntax.engine === 'node --check', '复验：return a +; 被 node --check 拦（得 ' + JSON.stringify(rp5.checks.syntax) + '）')
+  const rp6 = await handle({ workspace_dir: FIXTURES, file: 'src/a.js', new_content: 'export function add(a, b) { return a + b }\n' }, okParserCtx)
+  assert(rp6.valid === true && /node --check/.test(rp6.next_step || ''), '复验：合法 JS 通过且 next_step 点名引擎（得 ' + (rp6.next_step || '') + '）')
 
   const mixedIndent = 'def foo():\n  return 42\n    x = 1\n'
   const r3 = await handle({ workspace_dir: FIXTURES, file: 'src/auth.py', new_content: mixedIndent }, mockContext)

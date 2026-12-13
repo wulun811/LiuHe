@@ -1,7 +1,7 @@
 import { join, dirname, sep, resolve, basename, extname } from 'node:path'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, rmSync, statSync, readdirSync, renameSync, realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { ErrorCodes, makeError, validateFilePath, findClosestMatch } from '../../error-codes.js'
+import { ErrorCodes, makeError, validateFilePath, findClosestMatch, findProtectedSegment, protectedPathErrorExtra } from '../../error-codes.js'
 import { registerWriter } from '../../writer-registry.js'
 import { acquireLock, renameRetry, validateSyntax, reconcileBracketWithSyntax, shouldBlockValidation } from '../../write-runtime.js'
 import { checkBracketBalance as sharedBracketCheck } from '../../write-edit.js'
@@ -82,6 +82,9 @@ export class TransactionStore {
     this.projectRoot = projectRoot
     this.langParser = opts.langParser || null
     this.safety = opts.safety || null
+    // 受保护路径确认（allow_protected_path）：本次调用的显式确认开关；逐文件确认另由 manifest
+    // protected_confirmed 记录（store 在确认写入时落盘），commit/rollback/undo 凭记录放行同一文件。
+    this.allowProtectedPath = opts.allowProtectedPath === true || opts.allow_protected_path === true
     this.txnRoot = txnRootFor(projectRoot)
     if (!existsSync(this.txnRoot)) {
       mkdirSync(this.txnRoot, { recursive: true })
@@ -168,6 +171,31 @@ export class TransactionStore {
     return this._sweepReport || { candidates: 0, swept: [], kept: [], kept_count: 0, kept_truncated: false, errors: 0 }
   }
 
+  // 受保护路径确认口径：本次调用显式 allowProtectedPath > 本事务 manifest 已记录确认 > 无（PATH_BLOCKED + confirm_required）
+  _pathOptsFor(txnId, fileRel) {
+    if (this.allowProtectedPath) return { allowProtectedPath: true }
+    if (txnId) {
+      try {
+        if (this._readManifest(txnId)?.files?.[fileRel]?.protected_confirmed === true) return { allowProtectedPath: true }
+      } catch {}
+    }
+    return { allowProtectedPath: false }
+  }
+
+  _optsForMeta(meta) {
+    return { allowProtectedPath: this.allowProtectedPath === true || meta?.protected_confirmed === true }
+  }
+
+  _blockedError(pathCheck, fileRel) {
+    return makeError(ErrorCodes.PATH_BLOCKED, pathCheck.detail, { file: fileRel, ...protectedPathErrorExtra(pathCheck) })
+  }
+
+  _protectedInfoFor(pathCheck, fileRel) {
+    if (pathCheck?.protected_confirmed) return { protected_segment: pathCheck.protected_segment, protected_confirmed: true }
+    const hit = findProtectedSegment(fileRel)
+    return hit?.confirmable && this.allowProtectedPath ? { protected_segment: hit.name, protected_confirmed: true } : null
+  }
+
   begin(name) {
     // r54(P0-2): name 直接拼进目录名——消毒防路径穿越。rename-symbol 用未校验的 symbol 拼 name
     // （`rename_${symbol}_to_${newName}`），symbol="/../../etc/x" 可逃出 .ai-transactions。白名单替换。
@@ -219,9 +247,9 @@ export class TransactionStore {
   }
 
   async backupFile(txnId, fileRel) {
-    const pathCheck = validateFilePath(fileRel)
+    const pathCheck = validateFilePath(fileRel, undefined, this._pathOptsFor(txnId, fileRel))
     if (pathCheck.blocked) {
-      return makeError(ErrorCodes.PATH_BLOCKED, pathCheck.detail, { file: fileRel, reason: pathCheck.reason })
+      return this._blockedError(pathCheck, fileRel)
     }
 
     if (!existsSync(this._txnPath(txnId))) {
@@ -234,9 +262,9 @@ export class TransactionStore {
     const manifest = this._readManifest(txnId)
     if (manifest.files[fileRel]) return
     // r8(B1)：写备份前 realpath 越界守卫（workspace 内 symlink 指向外部）
-    const guardB = _guardWritePath(this.projectRoot, fileRel)
+    const guardB = _guardWritePath(this.projectRoot, fileRel, this._pathOptsFor(txnId, fileRel))
     if (guardB.blocked) {
-      return makeError(ErrorCodes.PATH_BLOCKED, guardB.detail, { file: fileRel, reason: guardB.reason })
+      return this._blockedError(guardB, fileRel)
     }
 
     const srcPath = join(this.projectRoot, fileRel)
@@ -266,9 +294,10 @@ export class TransactionStore {
         { file: fileRel, reason: 'backup_write_failed', note: 'Nothing was written. Without a preimage this transaction could not be safely rolled back.' })
     }
     // r8(E4)：manifest read-modify-write 串行化——并行 edit 同一事务不再丢备份条目
+    const protectedInfo = this._protectedInfoFor(pathCheck, fileRel)
     await _withManifestLock(txnId, () => {
       const m = this._readManifest(txnId)
-      m.files[fileRel] = { backupName, size: stat.size }
+      m.files[fileRel] = { backupName, size: stat.size, ...(protectedInfo || {}) }
       this._writeManifest(txnId, m)
     })
     return { backedUp: true }
@@ -278,13 +307,13 @@ export class TransactionStore {
     if (!_isSafeTxnId(txnId)) {
       return makeError(ErrorCodes.TXN_NOT_FOUND, `Transaction not found: ${txnId}`, { txnId })
     }
-    const pathCheck = validateFilePath(fileRel)
+    const pathCheck = validateFilePath(fileRel, undefined, this._pathOptsFor(txnId, fileRel))
     if (pathCheck.blocked) {
-      return makeError(ErrorCodes.PATH_BLOCKED, pathCheck.detail, { file: fileRel, reason: pathCheck.reason })
+      return this._blockedError(pathCheck, fileRel)
     }
-    const guard = _guardWritePath(this.projectRoot, fileRel)
+    const guard = _guardWritePath(this.projectRoot, fileRel, this._pathOptsFor(txnId, fileRel))
     if (guard.blocked) {
-      return makeError(ErrorCodes.PATH_BLOCKED, guard.detail, { file: fileRel, reason: guard.reason })
+      return this._blockedError(guard, fileRel)
     }
 
     // r8(B1)：与 write_symbol/batch_edit 共用 .mlock——此前完全绕锁，并行写会静默互相覆盖
@@ -334,16 +363,16 @@ export class TransactionStore {
 
   // 13-A：dry-run 预览——只验证可匹配性与校验结果，不落盘/不写 manifest/不建备份（用户提：一次不匹配全回滚代价大）
   async previewEdits(fileRel, edits, opts = {}) {
-    const pathCheck = validateFilePath(fileRel)
+    const pathCheck = validateFilePath(fileRel, undefined, this._pathOptsFor(opts.txnId || null, fileRel))
     if (pathCheck.blocked) {
-      return makeError(ErrorCodes.PATH_BLOCKED, pathCheck.detail, { file: fileRel, reason: pathCheck.reason })
+      return this._blockedError(pathCheck, fileRel)
     }
     if (opts.txnId && !_isSafeTxnId(opts.txnId)) {
       return makeError(ErrorCodes.TXN_NOT_FOUND, `Transaction not found: ${opts.txnId}`, { txnId: opts.txnId })
     }
-    const guard = _guardWritePath(this.projectRoot, fileRel)
+    const guard = _guardWritePath(this.projectRoot, fileRel, this._pathOptsFor(opts.txnId || null, fileRel))
     if (guard.blocked) {
-      return makeError(ErrorCodes.PATH_BLOCKED, guard.detail, { file: fileRel, reason: guard.reason })
+      return this._blockedError(guard, fileRel)
     }
     const absPath = join(this.projectRoot, fileRel)
     if (!existsSync(absPath)) {
@@ -382,9 +411,9 @@ export class TransactionStore {
     if (!_isSafeTxnId(txnId)) {
       return makeError(ErrorCodes.TXN_NOT_FOUND, `Transaction not found: ${txnId}`, { txnId })
     }
-    const pathCheck = validateFilePath(fileRel)
+    const pathCheck = validateFilePath(fileRel, undefined, this._pathOptsFor(txnId, fileRel))
     if (pathCheck.blocked) {
-      return makeError(ErrorCodes.PATH_BLOCKED, pathCheck.detail, { file: fileRel, reason: pathCheck.reason })
+      return this._blockedError(pathCheck, fileRel)
     }
     if (!existsSync(this._txnPath(txnId))) {
       return makeError(ErrorCodes.TXN_NOT_FOUND, `Transaction not found: ${txnId}`, { txnId })
@@ -392,9 +421,9 @@ export class TransactionStore {
     if (typeof content !== 'string') {
       return makeError(ErrorCodes.INVALID_INPUT, 'content (string) is required when create=true', { file: fileRel })
     }
-    const guard = _guardWritePath(this.projectRoot, fileRel)
+    const guard = _guardWritePath(this.projectRoot, fileRel, this._pathOptsFor(txnId, fileRel))
     if (guard.blocked) {
-      return makeError(ErrorCodes.PATH_BLOCKED, guard.detail, { file: fileRel, reason: guard.reason })
+      return this._blockedError(guard, fileRel)
     }
     const absPath = join(this.projectRoot, fileRel)
     // acquireLock 在父目录不存在时 ENOENT 裸抛——先建目录再取锁（竞争 create 同一路径时锁串行化）
@@ -421,9 +450,10 @@ export class TransactionStore {
       _atomicWrite(absPath, content, { fsync: true, preservePermissions: true })
       registerWriter(this.projectRoot, fileRel, 'transaction')
       const contentHash = sha256(Buffer.from(content, 'utf-8'))
+      const protectedInfo = this._protectedInfoFor(pathCheck, fileRel)
       await _withManifestLock(txnId, () => {
         const m = this._readManifest(txnId)
-        m.files[fileRel] = { ...(m.files[fileRel] || {}), created: true, new_hash: contentHash, last_txn_effect_hash: contentHash }
+        m.files[fileRel] = { ...(m.files[fileRel] || {}), created: true, new_hash: contentHash, last_txn_effect_hash: contentHash, ...(protectedInfo || {}) }
         this._writeManifest(txnId, m)
       })
       const res = { status: 'staged', file: fileRel, created: true, validation }
@@ -434,8 +464,10 @@ export class TransactionStore {
       res.written_to_disk = true
       res.write_reported = true          // 写函数已返回（不等于已读回验证）
       res.readback_verified = false      // 未做独立 read-back
+      res.readback_status = 'not_attempted'
       res.state_commit = 'pending'
       res.new_hash = contentHash
+      if (protectedInfo) { res.protected_segment = protectedInfo.protected_segment; res.protected_confirmed = true }
       res.note = `${fileRel} created and already written to disk; the transaction is NOT committed yet — call action=commit to finalize, or action=rollback to remove it.`
       const validationWarnings = (validation.diagnostics || []).map(d => ({ type: d.source, bracket: d.bracket, line: d.line, detail: d.message }))
       if (validationWarnings.length > 0) res.validation_warnings = validationWarnings
@@ -537,6 +569,7 @@ export class TransactionStore {
     // R4a：记录 new_hash——崩溃恢复三方判定的「已落盘」依据（对齐 recoverJournals 模式）
     // WP04：new_hash 同步透出——响应级「应用后实际写入内容 hash」（manifest 与 receipt 共用同源）
     const newHash = sha256(Buffer.from(result, 'utf-8'))
+    const protectedInfo = this._protectedInfoFor(null, fileRel) || (meta0?.protected_confirmed ? { protected_segment: meta0.protected_segment, protected_confirmed: true } : null)
     await _withManifestLock(txnId, () => {
       const m = this._readManifest(txnId)
       // G1-R1（LH-CE11/CE12）：区分两个不混淆的事实：
@@ -544,10 +577,11 @@ export class TransactionStore {
       //   last_txn_effect_hash —— 本事务【上一次已确认写入】的文件版本，每次成功写后刷新
       // 下游（rollback/undoCommit）用 new_hash 判断「当前是否事务产物」，用本字段判断
       // 「本事务是否在他人改动之上继续写过」——两者混用是 CE11 的根因。
-      m.files[fileRel] = { ...(m.files[fileRel] || {}), new_hash: newHash, last_txn_effect_hash: newHash }
+      m.files[fileRel] = { ...(m.files[fileRel] || {}), new_hash: newHash, last_txn_effect_hash: newHash, ...(protectedInfo || {}) }
       this._writeManifest(txnId, m)
     })
     const res = { status: 'staged', file: fileRel, edits_applied: applied, validation, new_hash: newHash }
+    if (protectedInfo) { res.protected_segment = protectedInfo.protected_segment; res.protected_confirmed = true }
     // G0 / LH-S1-05 修复（2026-10-29）：staged 必须显式告知「已真实写盘」。
     // 旧回执只有 status:'staged'，而 staged 在多数工具链里意味着「暂存、尚未生效」——
     // 实测磁盘已变成新内容，回执却无一字承认（LLM 会误以为还要一步 apply）。
@@ -562,6 +596,7 @@ export class TransactionStore {
     // 目前不做 read-back（成本），所以 readback_verified 恒 false——宁可说未知，也不冒充已验。
     res.write_reported = true
     res.readback_verified = false
+    res.readback_status = 'not_attempted'
     res.state_commit = 'pending'
     res.note = `${fileRel} already written to disk (${applied} edit(s) applied); the transaction is NOT committed yet — call action=commit to finalize, or action=rollback to restore the original content.`
     if (failedEdits.length > 0) {
@@ -583,9 +618,9 @@ export class TransactionStore {
     if (!_isSafeTxnId(txnId)) {
       return makeError(ErrorCodes.TXN_NOT_FOUND, `Transaction not found: ${txnId}`, { txnId })
     }
-    const pathCheck = validateFilePath(fileRel)
+    const pathCheck = validateFilePath(fileRel, undefined, this._pathOptsFor(txnId, fileRel))
     if (pathCheck.blocked) {
-      return makeError(ErrorCodes.PATH_BLOCKED, pathCheck.detail, { file: fileRel, reason: pathCheck.reason })
+      return this._blockedError(pathCheck, fileRel)
     }
     if (!existsSync(this._txnPath(txnId))) {
       return makeError(ErrorCodes.TXN_NOT_FOUND, `Transaction not found: ${txnId}`, { txnId })
@@ -639,9 +674,9 @@ export class TransactionStore {
     if (!_isSafeTxnId(txnId)) {
       return makeError(ErrorCodes.TXN_NOT_FOUND, `Transaction not found: ${txnId}`, { txnId })
     }
-    const pathCheck = validateFilePath(fileRel)
+    const pathCheck = validateFilePath(fileRel, undefined, this._pathOptsFor(txnId, fileRel))
     if (pathCheck.blocked) {
-      return makeError(ErrorCodes.PATH_BLOCKED, pathCheck.detail, { file: fileRel, reason: pathCheck.reason })
+      return this._blockedError(pathCheck, fileRel)
     }
     if (!existsSync(this._txnPath(txnId))) {
       return makeError(ErrorCodes.TXN_NOT_FOUND, `Transaction not found: ${txnId}`, { txnId })
@@ -650,9 +685,9 @@ export class TransactionStore {
     if (!existsSync(absPath)) {
       return makeError(ErrorCodes.FILE_NOT_FOUND, `File does not exist: ${fileRel}`, { file: fileRel })
     }
-    const guard = _guardWritePath(this.projectRoot, fileRel)
+    const guard = _guardWritePath(this.projectRoot, fileRel, this._pathOptsFor(txnId, fileRel))
     if (guard.blocked) {
-      return makeError(ErrorCodes.PATH_BLOCKED, guard.detail, { file: fileRel, reason: guard.reason })
+      return this._blockedError(guard, fileRel)
     }
     const prefix = sha256(fileRel).slice(0, 16)
     const dir = this._stagingDir(txnId)
@@ -801,8 +836,8 @@ export class TransactionStore {
     // 第一轮：hash 前置检查 + 语法校验（原有语义保持不变）
     for (const fileRel of evidenceFiles) {
       const meta = manifest.files[fileRel]
-      const guard = _guardWritePath(this.projectRoot, fileRel)
-      if (guard.blocked) return conflict('PATH_BLOCKED', fileRel, guard.detail)
+      const guard = _guardWritePath(this.projectRoot, fileRel, this._optsForMeta(meta))
+      if (guard.blocked) return conflict('PATH_BLOCKED', fileRel, guard.detail, guard.confirmable ? 'Protected path: retry commit with allow_protected_path=true if this confirmation was intentional, or rollback instead.' : undefined)
       const abs = join(this.projectRoot, fileRel)
       if (!existsSync(abs)) return conflict('FILE_NOT_FOUND', fileRel, 'staged file missing at commit time')
       const curBuf = readFileSync(abs)
@@ -966,8 +1001,9 @@ export class TransactionStore {
     const skipped = []
     for (const [fileRel, meta] of Object.entries(manifest.files || {})) {
       if (meta.skipped) continue
-      // r8(B2)：manifest 内容不可信——每个 fileRel 过路径守卫，防植入 manifest 越界写
-      const guard = _guardWritePath(this.projectRoot, fileRel)
+      // r8(B2)：manifest 内容不可信——每个 fileRel 过路径守卫，防植入 manifest 越界写。受保护文件凭
+      // manifest protected_confirmed（store 确认写入时落盘）或本次调用显式 allow_protected_path 放行恢复。
+      const guard = _guardWritePath(this.projectRoot, fileRel, this._optsForMeta(meta))
       if (guard.blocked) { skipped.push({ file: fileRel, reason: guard.reason }); continue }
       // 13-A：created 文件回退 = 删除（仅内容仍为事务字节；外部改动 → skip）
       if (meta.created) {
@@ -1064,8 +1100,8 @@ export class TransactionStore {
 
     for (const [fileRel, meta] of Object.entries(manifest.files || {})) {
       if (meta.skipped) continue
-      // r8(B2)：manifest 内容不可信——每个 fileRel 过路径守卫
-      const guard = _guardWritePath(this.projectRoot, fileRel)
+      // r8(B2)：manifest 内容不可信——每个 fileRel 过路径守卫（受保护文件凭 manifest 确认记录放行，见 undoCommit 同口径）
+      const guard = _guardWritePath(this.projectRoot, fileRel, this._optsForMeta(meta))
       if (guard.blocked) {
         skipped.push({ file: fileRel, reason: guard.reason })
         continue

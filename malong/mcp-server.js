@@ -16,26 +16,16 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 // 分离）回退读 ../package.json——否则 npm 安装副本报告 0.0.0（DSH 狗粮 2026-10-13 发现）。
 const PKG_VERSION = readPackageVersion(__dirname)
 
-// 7-C（2026-10-07 专家复测 P1-B）：服务器运行身份——version + git commit（env MALONG_BUILD_COMMIT
-// 优先；其次读 .git/HEAD，npm 安装副本无 .git → commit=null）+ pid/node。health 直接可见。
-const BUILD_INFO = (() => {
-  let commit = process.env.MALONG_BUILD_COMMIT || null
-  if (!commit) {
-    for (const gitDir of [join(__dirname, '.git'), join(__dirname, '..', '.git')]) {
-      try {
-        const head = readFileSync(join(gitDir, 'HEAD'), 'utf-8').trim()
-        if (head.startsWith('ref: ')) { commit = readFileSync(join(gitDir, head.slice(5).trim()), 'utf-8').trim().slice(0, 12); break }
-        if (/^[0-9a-f]{7,40}$/i.test(head)) { commit = head.slice(0, 12); break }
-      } catch {}
-    }
-  }
-  return { version: PKG_VERSION, commit, pid: process.pid, node: process.version }
-})()
+// A01/Q2（2026-12-02 专家裁决）：服务器运行身份来自实际加载产物 build-info.json，
+// 不在运行时执行 git / 读当前 .git/HEAD，也不把宿主 env 当 build_commit。
+// build-info.json 缺失时 commit/build_id 为 unknown；dirty/artifact_hash 同样如实透出。
+import { getBuildIdentity } from './build-info.js'
+const BUILD_INFO = getBuildIdentity({ pid: process.pid, node: process.version })
 
 import { Semaphore, heavyToolWeight } from './semaphore.js'
 import { getStateDir, ensureStateDir, migrateLegacyStateDir, readPackageVersion } from './host-config.js'
 // TRACE v0（专家 0.6.1 §4）：只在 dispatch 层低成本挂钩，工具自身 schema 不为轨迹改动
-import { traceStarted, traceFinished, summarizeToolResult, traceEnabled, extractSuggestedTool, opaqueCallId } from './trace.js'
+import { traceStarted, traceFinished, summarizeToolResult, traceEnabled, extractSuggestedAction, opaqueCallId } from './trace.js'
 
 const REQUEST_TIMEOUT_MS = (() => { const n = parseInt(process.env.MALONG_REQUEST_TIMEOUT_MS || '120000', 10); return Number.isFinite(n) && n > 0 ? n : 120000 })()
 const SEMAPHORE_TIMEOUT_MS = 60_000
@@ -551,24 +541,33 @@ function handleRequest(req) {
           if (!timedOut) {
             try {
               const toolResult = await rawPromise
+              // A01：MCP content 实际正文只序列化一次；trace 记录三类长度，host 最终文本不可观测则缺失。
+              const prettyText = JSON.stringify(toolResult, null, 2)
               if (_traceOn) {
-                // 只取安全摘要；output_chars 是长度，不是正文
-                let _outChars = null
-                try { _outChars = JSON.stringify(toolResult)?.length ?? null } catch {}
+                const suggested = extractSuggestedAction(toolResult)
+                let _compactChars = null
+                try { _compactChars = JSON.stringify(toolResult)?.length ?? null } catch {}
                 let _truncated = null
                 try { _truncated = !!(toolResult && (toolResult.truncated || toolResult.output_truncated)) } catch {}
                 traceFinished({
                   tool: name, callId: _traceCallId, parentCallId: null, phase: 'finished',
                   latencyMs: Date.now() - _traceT0,
                   summary: summarizeToolResult(toolResult),
-                  nextAction: extractSuggestedTool(toolResult),
+                  nextAction: suggested?.tool ?? null,
+                  nextActionOptional: suggested ? suggested.optional === true : null,
                   // basis 只在真取到值时才声称来源——否则 next_action=null 配一句「来自 handler 字段」是自相矛盾
-                  nextActionBasis: extractSuggestedTool(toolResult) ? 'handler_next_action_field' : null,
-                  outputChars: _outChars, truncated: _truncated,
+                  nextActionBasis: suggested ? 'handler_next_action_field' : null,
+                  outputChars: prettyText.length,
+                  outputStats: {
+                    server_json_chars: _compactChars,
+                    mcp_text_chars: prettyText.length,
+                    mcp_text_bytes: Buffer.byteLength(prettyText, 'utf8'),
+                  },
+                  truncated: _truncated,
                 })
               }
               safeRespond(id, {
-                content: [{ type: 'text', text: JSON.stringify(toolResult, null, 2) }],
+                content: [{ type: 'text', text: prettyText }],
               })
             } finally {
               releaseSlot()

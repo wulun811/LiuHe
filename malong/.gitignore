@@ -1,4 +1,7 @@
 
+# 构建身份（由 scripts/stamp-build.mjs 生成；随发布物复制，不提交）
+build-info.json
+
 # 运行时产物（禁止提交）
 code-index.db
 code-index.db-shm

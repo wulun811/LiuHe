@@ -6,7 +6,7 @@
 import { existsSync } from 'node:fs'
 import {
   makeError, envelope, getTask, updateTaskCas, findOperation, payloadHash, newOperationId,
-  traceId, fileHash, operationEvent, ensureTaskVersion, assertTaskWritable, taskHeader, unknownTaskError, addWriteBasesToTask, writeBasesForOperation,
+  traceId, fileHash, operationEvent, ensureTaskVersion, assertTaskWritable, isTerminalLifecycle, taskHeader, unknownTaskError, addWriteBasesToTask, writeBasesForOperation,
   forwardWriteErrorDetail, stateCommitPendingText,
 } from '../entry-shared.js'
 import { writeSymbols } from '../../write-runtime.js'
@@ -31,7 +31,7 @@ export async function handle(args, context) {
     return unknownTaskError(workspaceDir, task_id)
   }
   if (task.workspace_dir !== workspaceDir) {
-    return makeError('task_workspace_mismatch', `task ${task_id} belongs to a different workspace_dir`)
+    return makeError('task_workspace_mismatch', `task ${task_id} belongs to workspace_dir ${task.workspace_dir}, not ${workspaceDir}`, 'Retry with top-level workspace_dir="' + task.workspace_dir + '" — that is the workspace this task_id belongs to (searched: "' + workspaceDir + '").')
   }
   const ver = ensureTaskVersion(task)
   if (!ver.ok) {
@@ -87,12 +87,16 @@ export async function handle(args, context) {
       patch: w.patch, content: w.content, boundary: w.boundary,
       base_version, read_ref: rr, create: w.create === true,
       ...(w.preserve_decorators === false ? { preserve_decorators: false } : {}),
+      ...(w.allow_protected_path === true ? { allow_protected_path: true } : {}),
     })
   }
   const files = [...new Set(normalized.map(n => n.file_path))]
   const allCreate = normalized.length > 0 && normalized.every(n => n.create === true)
   const allOrNothing = args?.policy?.all_or_nothing !== false
   const dry_run = args?.dry_run !== false
+
+  // 复验 P3：base_versions 按 file+base 去重（同文件两条编辑旧实现记两条一模一样的基准）
+  const baseVersions = [...new Map(normalized.map(n => [n.file_path + '|' + (n.base_version?.file?.hash || ''), { file: n.file_path, base: n.base_version?.file?.hash || null }])).values()]
 
   const payload_hash = payloadHash({
     task_id,
@@ -127,8 +131,10 @@ export async function handle(args, context) {
   }
 
   // LH-001：终态守卫——cancelled 任务拒绝新副作用操作（上面的 succeeded dedup 复读已放行）
+  // trial2：只读预览（dry_run）与 code_check/code_patch 预览同口径放行；落盘仍拒绝。
   const guard = assertTaskWritable(task)
-  if (guard) return guard
+  const terminalPreview = dry_run && isTerminalLifecycle(task.lifecycle) && task.lifecycle !== 'cancelled'
+  if (guard && !terminalPreview) return guard
 
   const writeArgs = {
     workspace_dir: workspaceDir,
@@ -137,16 +143,18 @@ export async function handle(args, context) {
       patch: n.patch, content: n.content, boundary: n.boundary, base_version: n.base_version,
       create: n.create === true,
       ...(n.preserve_decorators === false ? { preserve_decorators: false } : {}),
+      ...(n.allow_protected_path === true ? { allow_protected_path: true } : {}),
     })),
     policy: { all_or_nothing: allOrNothing },
     ...(args?.safety ? { safety: args.safety } : {}),
     ...(args?.allow_unsafe_no_base === true ? { allow_unsafe_no_base: true } : {}),
+    ...(args?.allow_protected_path === true ? { allow_protected_path: true } : {}),
   }
 
   // ── 预览：不落盘、不记操作 ──
   if (dry_run) {
     const r = await runBatch(writeArgs, true, context)
-    if (!r.success) return mapBatchError(r, null, { workspace_dir: workspaceDir, task_id })
+    if (!r.success) return mapBatchError(r, null, { workspace_dir: workspaceDir, task_id, task, dryRun: true })
     const vmap = r.validation || {}
     const previewErrorFiles = Object.entries(vmap).filter(([, v]) => v?.syntax?.status === 'fail' || v?.bracket?.status === 'fail').map(([f]) => f)
     const previewHasErrors = previewErrorFiles.length > 0
@@ -155,13 +163,13 @@ export async function handle(args, context) {
     const noBasePreview = missingBaseFiles.length > 0
     // WP08R-2 G4（D2 决策）：预览回显 ≤2KB 抄写友好；超限改「复用」指示（R5 实测：预览+apply 双回显占工具字符 40%）
     const writesEchoBytes = Buffer.byteLength(JSON.stringify(args?.writes || []), 'utf8')
-    const applyArgs = { workspace_dir: workspaceDir, task_id, dry_run: false, ...(args?.policy ? { policy: args.policy } : {}), ...(args?.safety ? { safety: args.safety } : {}), ...(args?.allow_unsafe_no_base === true ? { allow_unsafe_no_base: true } : {}), ...(args?.request_id ? { request_id: args.request_id } : {}) }
+    const applyArgs = { workspace_dir: workspaceDir, task_id, dry_run: false, ...(args?.policy ? { policy: args.policy } : {}), ...(args?.safety ? { safety: args.safety } : {}), ...(args?.allow_unsafe_no_base === true ? { allow_unsafe_no_base: true } : {}), ...(args?.allow_protected_path === true ? { allow_protected_path: true } : {}), ...(args?.request_id ? { request_id: args.request_id } : {}) }
     const applyNote = previewHasErrors
       ? 'Not executable yet: fix the validation errors and preview again.'
       : (writesEchoBytes <= 2048
         ? 'Preview only (no file changed). Call code_batch with these args to apply.'
         : 'Preview only (no file changed). Payload ' + writesEchoBytes + 'B too large to echo — reuse the exact writes from your previous call, with dry_run:false.')
-    const applyNextAction = noBasePreview
+    const applyNextAction = terminalPreview ? null : noBasePreview
       ? { tool: 'code_read', args: { workspace_dir: workspaceDir, task_id, locator: { file_path: missingBaseFiles[0] } }, note: 'Preview OK (no file changed) but no base_version for: ' + missingBaseFiles.join(', ') + '. Read each FILE first (code_read whole file), then resubmit the same writes with read_refs and dry_run:false.' }
       : (writesEchoBytes <= 2048
         ? { tool: 'code_batch', args: { ...applyArgs, writes: args?.writes }, note: applyNote }
@@ -175,6 +183,7 @@ export async function handle(args, context) {
         effect: 'preview', dry_run: true, files,
         ...((previewHasErrors || noBasePreview) ? { warning: [previewHasErrors ? 'syntax/bracket validation failed — apply will be blocked unless safety.block_on_validation_error=false' : null, noBasePreview ? 'no base_version for: ' + missingBaseFiles.join(', ') + ' — applying requires a read_ref for each file; code_read each file, then resubmit with the refs it returns' : null].filter(Boolean).join(' ') } : {}),
         ...(noBasePreview ? { preview_without_base: true } : {}),
+        ...(terminalPreview ? { terminal_preview: true } : {}),
         intended_files: r.intended_files || null, diff: r.diff || null, validation: r.validation || null,
         ...(r.partial_failures ? { partial_failures: r.partial_failures } : {}),
       },
@@ -182,7 +191,7 @@ export async function handle(args, context) {
       extra: {
         request_id: args?.request_id,
         next_action: applyNextAction,
-        next_step: noBasePreview ? 'Preview only (no file changed; no base_version). code_read each file first, then resubmit the same writes with the read_refs it returns and dry_run:false.' : (writesEchoBytes <= 2048 ? 'Preview only. To apply, call code_batch with next_action.args (dry_run=false).' : 'Preview only. To apply, reuse your previous writes with dry_run=false (payload too large to echo).'),
+        next_step: terminalPreview ? 'Task is terminal: read-only preview only (nothing applied or recorded); applying it here would be rejected with task_terminal — start a new code_task for the change.' : (noBasePreview ? 'Preview only (no file changed; no base_version). code_read each file first, then resubmit the same writes with the read_refs it returns and dry_run:false.' : (writesEchoBytes <= 2048 ? 'Preview only. To apply, call code_batch with next_action.args (dry_run=false).' : 'Preview only. To apply, reuse your previous writes with dry_run=false (payload too large to echo).')),
       },
     })
   }
@@ -200,7 +209,7 @@ export async function handle(args, context) {
     // 先 dry_run 取每文件 intended 哈希（预校验 + 崩溃后识别“已写”），不落盘
     // all_or_nothing：预演失败即拒；best_effort：允许逐文件失败，仅对预演通过的文件记 intended
     const pv = await runBatch(writeArgs, true, context)
-    if (!pv.success && allOrNothing) return mapBatchError(pv, null, { workspace_dir: workspaceDir, task_id })
+    if (!pv.success && allOrNothing) return mapBatchError(pv, null, { workspace_dir: workspaceDir, task_id, task, dryRun: true })
     const plannedFiles = pv.intended_files ? Object.keys(pv.intended_files) : files
     const pre_hashes = {}
     for (const f of plannedFiles) if (!(f in pre_hashes)) pre_hashes[f] = fileHash(workspaceDir, f)
@@ -209,7 +218,7 @@ export async function handle(args, context) {
       request_id: args.request_id,
       payload_hash, state: 'prepared', kind: 'batch',
       files: plannedFiles, mode: allOrNothing ? 'all_or_nothing' : 'best_effort',
-      base_versions: normalized.map(n => ({ file: n.file_path, base: n.base_version?.file?.hash || null })),
+      base_versions: baseVersions,
       pre_hashes,
       intended_hashes: pv.intended_files || null,
       created: new Date().toISOString(),
@@ -238,13 +247,13 @@ export async function handle(args, context) {
   if (!r.success) {
     // WP04：READBACK_MISMATCH → indeterminate（文件已写但内容不可信）；重试按 intended hash reconcile
     if (op) finalizeOperation(workspaceDir, task_id, currentRev, op, { state: writeErrorCode(r) === 'READBACK_MISMATCH' ? 'indeterminate' : 'failed', error_code: writeErrorCode(r), updated: now })
-    return mapBatchError(r, op, { workspace_dir: workspaceDir, task_id })
+    return mapBatchError(r, op, { workspace_dir: workspaceDir, task_id, task })
   }
 
   const finalOp = {
     ...(op || {
       operation_id: newOperationId(), request_id: null, payload_hash, kind: 'batch',
-      files, mode: allOrNothing ? 'all_or_nothing' : 'best_effort', base_versions: normalized.map(n => ({ file: n.file_path, base: n.base_version?.file?.hash || null })),
+      files, mode: allOrNothing ? 'all_or_nothing' : 'best_effort', base_versions: baseVersions,
       created: now,
     }),
     state: 'succeeded', updated: now,
@@ -277,11 +286,11 @@ export async function handle(args, context) {
 
   let writeBases = {}
   const cas2 = updateTaskCas(workspaceDir, task_id, currentRev, (t) => {
-    const ev = operationEvent(t, finalOp, { node: 'edit', result_kind: 'partial' })
     writeBases = addWriteBasesToTask(t, workspaceDir,
       Object.entries(r.intended_files || {}).map(([file, hash]) => ({ file, hash })),
       { operation_id: finalOp.operation_id })
-    return ev
+    // 写基准必须在同一事件里落盘；只写快照会在快照丢失时带走恢复资产。
+    return operationEvent(t, finalOp, { node: 'edit', result_kind: 'partial', write_bases: t.write_bases })
   })
   if (!cas2.ok) {
     return envelope({
@@ -294,6 +303,7 @@ export async function handle(args, context) {
           ...opGuarantee('batch', allCreate),
           files: files.map(f => ({ file: f, status: fileStatus(f), pre_file_hash: (finalOp.base_versions || []).find(b => b.file === f)?.base || null, intended_file_hash: resultHashes[f] || null, result_file_hash: resultHashes[f] || null })),
           committed: false, result_kind: 'partial', index_sync: r.reindex || null,
+          readback_status: r.readback_verified === true ? 'passed' : 'failed',
           readback_verified: r.readback_verified === true,
           ...(r.partial_failures ? { partial_failures: r.partial_failures } : {}),
           ...(r.rolled_back ? { rolled_back: r.rolled_back } : {}),
@@ -306,13 +316,14 @@ export async function handle(args, context) {
   }
 
   // P3（0.5.17）：write_bases 已在记录成功操作的同一 CAS 里登记（不额外推 revision）
-  const counts = []
-  if (writtenFiles.length) counts.push(writtenFiles.length + ' written')
-  if (unchangedFiles.length) counts.push(unchangedFiles.length + ' unchanged')
-  if (partialFailures.length) counts.push(partialFailures.length + ' failed')
+  const itemList = Array.isArray(r.items) ? r.items : []
+  const alreadyAppliedItems = itemList.filter(it => it.status === 'already_applied')
+  // 复验 P3：摘要按条目计数不按文件——2 条写入同一文件旧文案报 "1 written"，正是上轮 P0 静默丢写的伪装面。
+  const writtenItems = itemList.filter(it => it.status === 'ok').length
+  const editCount = (writtenItems + alreadyAppliedItems.length) || writtenFiles.length
   const summary = noEffect
     ? 'No change applied — ' + unchangedFiles.length + ' file(s) already matched' + (partialFailures.length ? ', ' + partialFailures.length + ' failed' : '') + '. result_kind=partial (no checks run).'
-    : 'Batch applied: ' + (counts.join(', ') || 'no file changed') + ' (' + files.length + ' file(s)). result_kind=partial (no checks run).'
+    : 'Batch applied: ' + editCount + ' edit(s) in ' + files.length + ' file(s)' + (alreadyAppliedItems.length && !noEffect ? ', ' + alreadyAppliedItems.length + ' already applied' : '') + (partialFailures.length ? ', ' + partialFailures.length + ' failed' : '') + '. result_kind=partial (no checks run).'
   return envelope({
     task: taskHeader(cas2.task),
     observation: {
@@ -326,6 +337,7 @@ export async function handle(args, context) {
       result_kind: 'partial', mode: r.mode,
       ...(noEffect ? { no_effect: true, unchanged_files: unchangedFiles, state_commit: 'not_attempted' } : {}),
       files, diff: r.diff || null, reindex: r.reindex || null, operation: finalOp,
+      ...(Array.isArray(r.items) && r.items.length ? { items: r.items.map(it => ({ item_index: it.item_index ?? null, file: it.file_path, status: it.status })), already_applied_items: alreadyAppliedItems.map(it => it.item_index ?? null) } : {}),
       ...(Object.keys(writeBases).length ? { write_read_refs: writeBases } : {}),
       ...(r.partial_failures ? { partial_failures: r.partial_failures } : {}),
       ...(r.rolled_back ? { rolled_back: r.rolled_back } : {}),
@@ -338,6 +350,7 @@ export async function handle(args, context) {
         committed: !noEffect, result_kind: 'partial', index_sync: r.reindex || null,
         // R16k：回读比对已做（不一致返回 READBACK_MISMATCH），如实申报；
         // 仅 'enforced' 这种口号字段，上层（trace/调用方）读不出「验过了」。
+        readback_status: r.readback_verified === true ? 'passed' : 'failed',
         readback_verified: r.readback_verified === true,
         readback: 'enforced',
         ...(r.partial_failures ? { partial_failures: r.partial_failures } : {}),
@@ -442,11 +455,21 @@ function toExecutableNextAction(na, ctx) {
 function mapBatchError(r, op, ctx) {
   const e = (r?.error && typeof r.error === 'object') ? r.error : {}
   const code = writeErrorCode(r)
+  // 复验 P3：失败回执声明净写入——ok 条目为 0、已写文件全数回滚、或 dry-run 预演失败时，零写入可证
+  const _items = Array.isArray(r?.items) ? r.items : []
+  const _okFiles = [...new Set(_items.filter(i => i.status === 'ok').map(i => i.file_path || i.file).filter(Boolean))]
+  const _rolled = new Set(Array.isArray(r?.rolled_back) ? r.rolled_back : [])
+  const _zeroWrites = ctx?.dryRun === true || _okFiles.length === 0 || _okFiles.every(f => _rolled.has(f))
+  // B02：冲突时把同任务、同文件的 wbase_* 作为「候选」透出；不自动采用，也不保证仍是最新。
+  const wb = (e.file && Array.isArray(ctx?.task?.write_bases))
+    ? [...ctx.task.write_bases].reverse().find(b => b.canonical_path === e.file || b.locator?.file_path === e.file)
+    : null
   return {
     ok: false,
     error: code,
     code,
     message: toS2ReadTool(e.message || r?.message) || 'batch write failed',
+    ...(_zeroWrites ? { applied: 0, zero_writes: true, atomic: true } : { applied_items: _items.filter(i => i.status === 'ok').length }),
     // 0.5.29：判据详情随结论一起透出（validation/assembled_excerpt/hint/txn_id）
     ...forwardWriteErrorDetail(r),
     ...(e.conflict_type ? { conflict_type: e.conflict_type } : {}),
@@ -454,6 +477,10 @@ function mapBatchError(r, op, ctx) {
     ...(e.itemIndex != null ? { item_index: e.itemIndex } : {}),
     ...(e.suggestion || r?.suggestion ? { suggestion: toS2ReadTool(e.suggestion || r.suggestion) } : {}),
     ...(e.next_action ? { next_action: toExecutableNextAction(e.next_action, ctx) } : {}),
+    ...(wb ? {
+      wbase_candidates: [{ read_ref: wb.read_ref, file: wb.canonical_path, file_version: wb.file_version }],
+      wbase_note: 'Candidate only: this wbase_* is from the same task/file, not a guarantee. If you wrote the file yourself, verify it still matches file_version and reuse it; otherwise code_read the file. Do not auto-rebase.',
+    } : {}),
     ...(r?.partial_failures ? { partial_failures: r.partial_failures } : {}),
     ...(op ? { operation: { operation_id: op.operation_id, state: op.state } } : {}),
     trace_id: traceId(),

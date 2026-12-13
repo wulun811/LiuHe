@@ -62,7 +62,7 @@ await codeIndex.init(core)
 const svc = services.codeIndex
 
 await svc.initWorkspace(wsA)
-assert(svc.getCurrentWorkspaceHash() === wsDir(wsA).split('/').pop(), 'A 初始化后 currentWorkspace=A')
+assert(svc.getCurrentWorkspaceHash() === basename(wsDir(wsA)), 'A 初始化后 currentWorkspace=A')
 
 // 发起切 B（不 await）——第一个微任务时 initDb 仍在途（旧实现已把 _db 置 null）
 const pSwitch = svc.initWorkspace(wsB)
@@ -73,7 +73,7 @@ try { await svc.searchSymbols('anything') } catch (e) { threw = e }
 assert(threw === null, '切换窗口 searchSymbols 不得抛（旧实现 TypeError）: ' + (threw && threw.message))
 
 await pSwitch
-assert(svc.getCurrentWorkspaceHash() === wsDir(wsB).split('/').pop(), '切换完成后 currentWorkspace=B')
+assert(svc.getCurrentWorkspaceHash() === basename(wsDir(wsB)), '切换完成后 currentWorkspace=B')
 const after = await svc.searchSymbols('anything')
 assert(Array.isArray(after), '切换后 searchSymbols 正常返回数组')
 

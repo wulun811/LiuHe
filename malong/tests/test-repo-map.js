@@ -228,6 +228,13 @@ assert(String(e1.suggestion).includes('reindex'), '未索引返回 reindex 建�
 await repoMap.stop()
 assert(svc.getSummary() === null, 'stop 后缓存清空')
 
+// Tier3：repo_map handler 对不存在工作区返回 invalid_input（不是 workspace_not_indexed）
+{
+  const rhs = await import('../tools/tool-repo-map/handler.js')
+  const bad = await rhs.handle({ workspace_dir: '/nonexistent-tier3-ws' }, { repoMapService: svc, getWorkspaceDir: () => WS })
+  assert(bad && bad.error === 'invalid_input', 'Tier3 repo_map 不存在工作区 → invalid_input（得 ' + JSON.stringify(bad && bad.error) + '）')
+}
+
 try { rmSync(WS, { recursive: true, force: true }) } catch {}
 console.log(`== test-repo-map: ${pass} passed, ${fail} failed ==`)
 if (fail > 0) process.exit(1)

@@ -14,6 +14,28 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renam
 import { join, basename } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { getStateDir } from './host-config.js'
+import { getBuildIdentity, getProcessStartMs, processInstanceId, hostSessionId } from './build-info.js'
+
+// A01/Q5（2026-12-02 专家裁决）：轨迹 schema v3。v 仍为 1（事件外壳兼容），
+// 新维度单独标注；老消费者忽略未知字段，旧记录不改写。
+export const TRACE_SCHEMA_VERSION = 3
+const BUILD = getBuildIdentity()
+const PRODUCT_VERSION = BUILD.version
+const BUILD_COMMIT = BUILD.build_commit
+const BUILD_ID = BUILD.build_id
+const BUILD_DIRTY = BUILD.dirty
+const ARTIFACT_HASH = BUILD.artifact_hash
+const BUILD_INFO_SOURCE = BUILD.build_info_source
+const BUILD_BRIDGE_HASH = BUILD.components?.bridge?.sha256 || 'unknown'
+const BUILD_PARSER_HASH = BUILD.components?.parser?.sha256 || 'unknown'
+const BUILD_PARSER_VERSION = BUILD.components?.parser?.version || 'unknown'
+const PROCESS_INSTANCE = processInstanceId({ pid: process.pid, startMs: getProcessStartMs() })
+const HOST_SESSION = hostSessionId()
+const TRACE_HOST = process.env.MALONG_HOST || 'unknown'
+const TRACE_INTERFACE = process.env.MALONG_INTERFACE === 'classic' || process.env.MALONG_INTERFACE === 'diagnostic'
+  ? process.env.MALONG_INTERFACE
+  : 'graph'
+const GRAPH_VERSION = TRACE_INTERFACE === 'graph' ? 'graph-13-v1' : null
 
 export const TRACE_MODES = ['off', 'errors', 'all']
 const MAX_BYTES = 4 * 1024 * 1024       // 单文件上限（专家建议 2–5MB）
@@ -85,14 +107,19 @@ export function deriveSessionId({ pid, startMs } = {}) {
 // 热更新、测试动态 import）会变，同一进程会被拆成多个 session——
 // 同一个 MCP 进程的调用被当成两段，聚合就错了一半。反推值只依赖进程本身，
 // 取整到秒以消除两次计算的毫秒级抖动。
-const PROCESS_START_MS = Math.round((Date.now() - process.uptime() * 1000) / 1000) * 1000
-let _sessionIdCache = null
-function currentSessionId() {
-  if (_sessionIdCache) return _sessionIdCache
+// 模块可能在同一进程内被重新加载（测试动态 import、缓存 query、热更新）；
+// 进程启动时刻必须跨模块实例稳定，否则同一进程会被拆成两个 session。用 globalThis 缓存。
+const PROCESS_START_MS = getProcessStartMs()
+let _sessionInfoCache = null
+function currentSessionInfo() {
+  if (_sessionInfoCache) return _sessionInfoCache
   const fromEnv = ephemeralSessionId()
-  if (fromEnv) { _sessionIdCache = fromEnv; return _sessionIdCache }
-  _sessionIdCache = deriveSessionId({ pid: process.pid, startMs: PROCESS_START_MS })
-  return _sessionIdCache
+  if (fromEnv) {
+    _sessionInfoCache = { id: fromEnv, source: 'env' }
+    return _sessionInfoCache
+  }
+  _sessionInfoCache = { id: deriveSessionId({ pid: process.pid, startMs: PROCESS_START_MS }), source: 'process' }
+  return _sessionInfoCache
 }
 
 // 轨迹目录：唯一位置。所有读写都经它，不得再直接 join(getStateDir(), ...)
@@ -221,19 +248,26 @@ function normalizeErrorCode(v) {
 }
 // 轨迹字段白名单：写入边界是唯一出口，将来给调用方加字段也不会自动落盘
 const TRACE_FIELDS = new Set([
-  'v', 'ts', 'session', 'call_id', 'parent_call_id', 'tool', 'phase', 'latency_ms',
-  'outcome', 'effect', 'state_commit', 'verification', 'next_action', 'next_action_basis',
-  'error_code', 'output_chars', 'truncated',
+  'v', 'ts', 'session', 'session_source', 'call_id', 'parent_call_id', 'tool', 'phase', 'latency_ms',
+  'trace_schema_version', 'product_version', 'build', 'build_commit', 'build_id', 'build_dirty', 'artifact_hash', 'build_info_source', 'build_bridge_hash', 'build_parser_hash', 'build_parser_version', 'host', 'interface', 'graph_version', 'process_instance', 'host_session', 'host_session_source',
+  'outcome', 'effect', 'derived_effect', 'state_commit', 'verification', 'verification_kind', 'readback',
+  'next_action', 'next_action_optional', 'next_action_basis',
+  'error_code', 'output_chars', 'server_json_chars', 'mcp_text_chars', 'mcp_text_bytes', 'host_visible_chars', 'truncated', 'timings',
 ])
 
-export function extractSuggestedTool(result) {
+export function extractSuggestedAction(result) {
   if (!result || typeof result !== 'object') return null
   const candidates = [result.next_action, result.extra?.next_action, result.navigation?.next_action]
   for (const c of candidates) {
     const tool = c && typeof c === 'object' ? c.tool : null
-    if (typeof tool === 'string' && TOOL_NAME_RE.test(tool)) return tool
+    if (typeof tool === 'string' && TOOL_NAME_RE.test(tool)) return { tool, optional: c.optional === true }
   }
   return null
+}
+
+// 兼容旧调用：只要工具名。新调用应使用 extractSuggestedAction 以保留 optional 分类。
+export function extractSuggestedTool(result) {
+  return extractSuggestedAction(result)?.tool ?? null
 }
 
 // 只允许「已知安全快照字段」透传——白名单而非黑名单，防止未来给 args 加字段时泄漏
@@ -241,9 +275,11 @@ const SAFE_OUTCOME = new Set([
   'ok', 'success', 'error', 'version_conflict', 'not_applied', 'partial', 'failed',
   'not_run', 'timeout', 'abandoned', 'unknown', 'blocked', 'refused',
 ])
-const SAFE_EFFECT = new Set(['workspace_write', 'read_only', 'not_applied', 'unknown', 'none'])
+const SAFE_EFFECT = new Set(['workspace_write', 'read_only', 'not_applied', 'unknown', 'none', 'run'])
+const SAFE_DERIVED = new Set(['none', 'task_material', 'index_write', 'state_write', 'unknown'])
 const SAFE_STATE_COMMIT = new Set(['committed', 'pending', 'not_attempted', 'unknown'])
-const SAFE_VERIFICATION = new Set(['verified', 'not_run', 'failed', 'unknown'])
+const SAFE_VERIFICATION = new Set(['verified', 'not_run', 'failed', 'not_attempted', 'not_applicable', 'unknown'])
+const SAFE_READBACK = new Set(['not_attempted', 'matched', 'mismatch', 'not_applicable', 'unknown'])
 
 function pick(value, allowed) {
   const v = typeof value === 'string' ? value : ''
@@ -253,7 +289,7 @@ function pick(value, allowed) {
 // 从工具结果里提取「安全摘要」——绝不把结果正文写进轨迹
 export function summarizeToolResult(result, opts = {}) {
   if (!result || typeof result !== 'object') {
-    return { outcome: 'unknown', effect: 'unknown', state_commit: 'unknown', verification: 'unknown' }
+    return { outcome: 'unknown', effect: 'unknown', derived_effect: 'unknown', state_commit: 'unknown', verification: 'unknown', readback: 'unknown' }
   }
   const err = result.error || (result.success === false ? 'error' : null)
   let outcome = 'ok'
@@ -277,25 +313,61 @@ export function summarizeToolResult(result, opts = {}) {
       ?? (declaredReadOnly ? 'read_only' : undefined),
     SAFE_EFFECT,
   )
+  const derived_effect = pick(
+    result.derived_effect ?? obs.derived_effect ?? result.receipt?.derived_effect ?? obs.receipt?.derived_effect,
+    SAFE_DERIVED,
+  )
   // state_commit：写路径常只给 committed:true/false，由它推导 committed/not_attempted
   const rawCommit = result.state_commit ?? obs.state_commit ?? result.receipt?.state_commit ?? obs.receipt?.state_commit
   const rawCommitted = obs.committed ?? result.committed
   const stateCommit = rawCommit !== undefined
     ? pick(rawCommit, SAFE_STATE_COMMIT)
     : (typeof rawCommitted === 'boolean' ? (rawCommitted ? 'committed' : 'not_attempted') : 'unknown')
-  // verified 只有显式 readback_verified=true 才算；不得由 success 推导
-  let verification = 'unknown'
-  const rb = result.readback_verified ?? obs.readback_verified
+  // A01：readback 与 verification 分开。readback_verified=false 只说明「没做独立读回」
+  // （edit_transaction 的常见形状），不是行为校验失败；verification 只由真实检查证据得出。
+  const rbRaw = result.readback ?? obs.readback ?? result.receipt?.readback ?? obs.receipt?.readback
+  const rbVerified = result.readback_verified ?? obs.readback_verified
     ?? result.receipt?.readback_verified ?? obs.receipt?.readback_verified
-  if (rb === true) verification = 'verified'
-  else if (rb === false) verification = 'failed'
-  else if (result.verification === 'not_run' || result.verification === 'verified' || result.verification === 'failed') verification = result.verification
-  else verification = 'not_run'
+  let readback = 'unknown'
+  if (SAFE_READBACK.has(rbRaw)) readback = rbRaw
+  else if (rbRaw === 'enforced') readback = rbVerified === true ? 'matched' : (rbVerified === false ? 'not_attempted' : 'unknown')
+  else if (rbVerified === true) readback = 'matched'
+  else if (rbVerified === false) readback = 'not_attempted'
+  else if (declaredReadOnly || effect === 'read_only') readback = 'not_applicable'
+
+  let verification = 'unknown'
+  const evidence = result.evidence ?? obs.evidence
+  if (Array.isArray(evidence) && evidence.length) {
+    const results = evidence.map(e => e?.result).filter(Boolean)
+    if (results.some(r => r === 'failed')) verification = 'failed'
+    else if (results.length > 0 && results.every(r => r === 'passed')) verification = 'verified'
+    else verification = 'not_run'
+  } else if (result.verification === 'verified' || result.verification === 'failed' || result.verification === 'not_run' || result.verification === 'not_attempted' || result.verification === 'not_applicable' || result.verification === 'unknown') {
+    verification = result.verification
+  } else {
+    // 没有证据、也没有显式声明：不知道有没有做过行为验证 → unknown。
+    // 旧实现默认 not_run，会把「工具没报告」误写成「确定没跑」——两者不能混。
+    verification = 'unknown'
+  }
+  const verificationKinds = Array.isArray(evidence)
+    ? [...new Set(evidence.map(e => e?.kind).filter(Boolean))].slice(0, 4)
+    : []
+  // A03：timings 只收有界数字键，绝不透传任意对象/字符串（防路径/命令泄漏）。
+  const rawTimings = result.timings ?? obs.timings ?? result.receipt?.timings ?? obs.receipt?.timings
+  const timings = (rawTimings && typeof rawTimings === 'object' && !Array.isArray(rawTimings))
+    ? Object.fromEntries(Object.entries(rawTimings)
+      .filter(([k, v]) => /^[a-z][a-z0-9_]{0,40}$/.test(k) && Number.isFinite(v) && v >= 0 && v <= 3_600_000)
+      .slice(0, 12))
+    : null
   return {
     outcome,
     effect,
+    derived_effect,
     state_commit: stateCommit,
     verification,
+    readback,
+    ...(timings && Object.keys(timings).length ? { timings } : {}),
+    ...(verificationKinds.length ? { verification_kind: verificationKinds.join(',') } : {}),
     error_code: typeof result.code === 'string' ? result.code.slice(0, 64)
       : (typeof result.error_code === 'string' ? result.error_code.slice(0, 64) : null),
     ...(opts.includeOutputSize ? { output_chars: opts.outputChars ?? null, truncated: !!opts.truncated } : {}),
@@ -319,7 +391,26 @@ export function traceEvent(event) {
   const mode = getTraceMode()
   if (mode === 'off') return { written: false, reason: 'off' }
   try {
-    const record = { v: 1, ts: new Date().toISOString(), ...event }
+    const record = {
+      v: 1, ts: new Date().toISOString(),
+      trace_schema_version: TRACE_SCHEMA_VERSION,
+      product_version: PRODUCT_VERSION,
+      build: BUILD_COMMIT,
+      build_commit: BUILD_COMMIT,
+      build_id: BUILD_ID,
+      build_dirty: BUILD_DIRTY,
+      artifact_hash: ARTIFACT_HASH,
+      build_info_source: BUILD_INFO_SOURCE,
+      build_bridge_hash: BUILD_BRIDGE_HASH,
+      build_parser_hash: BUILD_PARSER_HASH,
+      build_parser_version: BUILD_PARSER_VERSION,
+      host: TRACE_HOST,
+      interface: TRACE_INTERFACE,
+      process_instance: PROCESS_INSTANCE,
+      ...(HOST_SESSION ? { host_session: HOST_SESSION, host_session_source: 'host_env' } : {}),
+      ...(GRAPH_VERSION ? { graph_version: GRAPH_VERSION } : {}),
+      ...event,
+    }
     // R16B-PRIV01：白名单 + 归一化只在写入前做一次（所有 trace* 入口共用）
     for (const k of Object.keys(record)) if (!TRACE_FIELDS.has(k)) delete record[k]
     record.call_id = normalizeCallId(record.call_id)
@@ -349,8 +440,10 @@ export function traceEvent(event) {
 
 // 调用开始：必须有 started，才能在崩溃后看出「有开始、无结果」
 export function traceStarted({ tool, callId, parentCallId }) {
+  const sess = currentSessionInfo()
   return traceEvent({
-    session: currentSessionId(),
+    session: sess.id,
+    session_source: sess.source,
     call_id: callId || null,
     parent_call_id: parentCallId || null,
     tool: String(tool || 'unknown').slice(0, 80),
@@ -359,9 +452,11 @@ export function traceStarted({ tool, callId, parentCallId }) {
 }
 
 // 调用结束：phase ∈ finished|timeout|abandoned
-export function traceFinished({ tool, callId, parentCallId, phase = 'finished', latencyMs, summary, nextAction, nextActionBasis, outputChars, truncated }) {
+export function traceFinished({ tool, callId, parentCallId, phase = 'finished', latencyMs, summary, nextAction, nextActionOptional = null, nextActionBasis, outputChars, outputStats = null, truncated }) {
+  const sess = currentSessionInfo()
   return traceEvent({
-    session: currentSessionId(),
+    session: sess.id,
+    session_source: sess.source,
     call_id: callId || null,
     parent_call_id: parentCallId || null,
     tool: String(tool || 'unknown').slice(0, 80),
@@ -369,13 +464,23 @@ export function traceFinished({ tool, callId, parentCallId, phase = 'finished', 
     latency_ms: Number.isFinite(latencyMs) ? Math.round(latencyMs) : null,
     outcome: summary?.outcome || 'unknown',
     effect: summary?.effect || 'unknown',
+    ...(summary?.derived_effect ? { derived_effect: summary.derived_effect } : {}),
     state_commit: summary?.state_commit || 'unknown',
     verification: summary?.verification || 'unknown',
+    ...(summary?.verification_kind ? { verification_kind: summary.verification_kind } : {}),
+    ...(summary?.readback ? { readback: summary.readback } : {}),
+    ...(summary?.timings && typeof summary.timings === 'object' ? { timings: summary.timings } : {}),
     // suggested_next_action 与真实下一调用分开记：这里只记「建议」，是否执行由下一条 started 决定
     next_action: typeof nextAction === 'string' ? nextAction.slice(0, 64) : null,
+    ...(nextActionOptional != null ? { next_action_optional: !!nextActionOptional } : {}),
     next_action_basis: typeof nextActionBasis === 'string' ? nextActionBasis.slice(0, 64) : null,
     error_code: summary?.error_code || null,
     ...(outputChars != null ? { output_chars: outputChars } : {}),
+    ...(outputStats && typeof outputStats === 'object' ? {
+      ...(outputStats.server_json_chars != null ? { server_json_chars: outputStats.server_json_chars } : {}),
+      ...(outputStats.mcp_text_chars != null ? { mcp_text_chars: outputStats.mcp_text_chars } : {}),
+      ...(outputStats.mcp_text_bytes != null ? { mcp_text_bytes: outputStats.mcp_text_bytes } : {}),
+    } : {}),
     ...(truncated != null ? { truncated: !!truncated } : {}),
   })
 }
@@ -398,6 +503,21 @@ export function traceStats() {
   return {
     mode,
     enabled: mode !== 'off',
+    schema_version: TRACE_SCHEMA_VERSION,
+    product_version: PRODUCT_VERSION,
+    build: BUILD_COMMIT,
+    build_commit: BUILD_COMMIT,
+    build_id: BUILD_ID,
+    build_dirty: BUILD_DIRTY,
+    artifact_hash: ARTIFACT_HASH,
+    build_info_source: BUILD_INFO_SOURCE,
+    build_bridge_hash: BUILD_BRIDGE_HASH,
+    build_parser_hash: BUILD_PARSER_HASH,
+    build_parser_version: BUILD_PARSER_VERSION,
+    process_instance: PROCESS_INSTANCE,
+    ...(HOST_SESSION ? { host_session: HOST_SESSION } : {}),
+    host: TRACE_HOST,
+    interface: TRACE_INTERFACE,
     dir: traceDir(),
     files,
     bytes,

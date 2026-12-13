@@ -29,7 +29,7 @@ writeFileSync(join(WS, F), CONTENT)
 const h = (s) => `sha256:${shared.sha256Hex(s)}`
 const material = { read_ref: 'read_1', locator: { file_path: F }, canonical_path: F, file_version: { hash: h(CONTENT) }, symbol_version: null }
 const patchOp = { operation_id: 'op1', kind: 'patch', request_id: null, state: 'succeeded', file: F, result_file_hash: h(CONTENT), result_kind: 'partial' }
-const evidence = { evidence_id: 'e1', kind: 'test', result: 'passed', operation_id: 'op1', scope: null, actual: { ran: true, exit_code: 0, duration_ms: 5 }, limitations: [] }
+const evidence = { evidence_id: 'e1', kind: 'test', result: 'passed', operation_id: 'op1', scope: null, source: 'verify_pipeline', provenance: { via: 'delegate', tool: 'verify_pipeline', stage: 'test' }, goal_revision: 1, depends_on: [{ file: F, hash: h(CONTENT) }], actual: { ran: true, exit_code: 0, duration_ms: 5, command: 'node --test' }, limitations: [] }
 function mkTask(id, extra = {}) {
   const t = { task_id: id, revision: 1, route: 'change', goal: 'change alpha', node: 'check', lifecycle: 'active', materials: [material], operations: [patchOp], evidence: [evidence], candidates: [{ file_path: F, name: 'alpha' }], workspace_dir: WS, ...extra }
   shared.putTask(WS, t, { type: 'task_created', task: t })
@@ -177,11 +177,164 @@ assert(r.allowed_actions.includes('code_check') && /re-run code_check/.test(r.ob
   assert(stOp.next_action.tool === 'code_control' && stOp.next_action.progress === 'waiting', '14-A AC31 运行中 operation → waiting（得 ' + JSON.stringify({ t: stOp.next_action.tool, p: stOp.next_action.progress }) + '）')
 }
 
+// ── B04 complete：显式关闭、不冒充验证、pending 阻断、终态拒绝、幂等 ──
+{
+  mkTask('t_done', { operations: [], evidence: [], result_kind: 'analysis_only' })
+  r = await control.handle({ workspace_dir: WS, task_id: 't_done', action: 'complete', reason: 'investigation done' })
+  assert(r.ok === true && r.observation.completed === true && r.observation.lifecycle === 'completed', 'complete 正常关闭（得 ' + JSON.stringify(r.observation || r.error) + '）')
+  assert(r.observation.verification === 'not_applicable', '只读任务 complete verification=not_applicable（得 ' + r.observation.verification + '）')
+  const tDone = store.getTask(WS, 't_done')
+  assert(tDone.lifecycle === 'completed' && tDone.completed_at && tDone.completion?.verification === 'not_applicable', 'complete 持久化 lifecycle/completed_at/completion')
+  const revDone = tDone.revision
+  const rDone2 = await control.handle({ workspace_dir: WS, task_id: 't_done', action: 'complete' })
+  assert(rDone2.observation.completed === true && rDone2.observation.idempotent === true, 'complete 幂等（得 ' + JSON.stringify(rDone2.observation) + '）')
+  assert(store.getTask(WS, 't_done').revision === revDone, 'complete 幂等不重复写 revision')
+
+  // Q4：写任务没有当前验证 → 正常 complete 拒绝；不得把 unverified 当正常完成。
+  mkTask('t_partial', { operations: [patchOp], evidence: [], result_kind: 'partial' })
+  r = await control.handle({ workspace_dir: WS, task_id: 't_partial', action: 'complete' })
+  assert(r.observation.closed === false && r.observation.completed === false && r.observation.closure_outcome === 'blocked', '写任务未验证 → 正常 complete 拒绝（得 ' + JSON.stringify(r.observation) + '）')
+  assert(r.observation.verification === 'unverified' && r.observation.unresolved.includes('behavior_test'), '拒绝回执保留 unverified/unresolved=behavior_test（得 ' + JSON.stringify(r.observation) + '）')
+  assert(store.getTask(WS, 't_partial').lifecycle === 'active', '正常 complete 被拒后 lifecycle 仍 active')
+  assert(!/tests passed/i.test(r.observation.summary || '') || /NOT a normal completion|does not mean tests passed/.test(r.observation.summary || ''), 'complete 摘要不得冒充测试通过（得 ' + r.observation.summary + '）')
+  // 显式 incomplete 关闭：lifecycle=completed，但 completed=false / closure_outcome=incomplete / unresolved 保留。
+  r = await control.handle({ workspace_dir: WS, task_id: 't_partial', action: 'complete', closure_mode: 'incomplete' })
+  assert(r.error === 'missing_parameter', 'incomplete close 缺 reason → missing_parameter（得 ' + JSON.stringify(r.error) + '）')
+  r = await control.handle({ workspace_dir: WS, task_id: 't_partial', action: 'complete', closure_mode: 'incomplete', reason: 'leave unverified for handoff' })
+  assert(r.ok === true && r.observation.closed === true && r.observation.completed === false, 'incomplete close 成功但不冒充正常完成（得 ' + JSON.stringify(r.observation) + '）')
+  assert(r.observation.closure_outcome === 'incomplete' && r.observation.verification === 'unverified' && r.observation.unresolved.includes('behavior_test'), 'incomplete close 明确 closure_outcome/verification/unresolved')
+  const tPartial = store.getTask(WS, 't_partial')
+  assert(tPartial.lifecycle === 'completed' && tPartial.completion?.closure_outcome === 'incomplete' && tPartial.completion?.verification === 'unverified', 'incomplete close 持久化 closure_outcome/verification')
+  const revPartial = tPartial.revision
+  const rPartial2 = await control.handle({ workspace_dir: WS, task_id: 't_partial', action: 'complete' })
+  assert(rPartial2.observation.idempotent === true && rPartial2.observation.completed === false && rPartial2.observation.closure_outcome === 'incomplete', 'incomplete close 幂等且不翻成正常完成')
+  assert(store.getTask(WS, 't_partial').revision === revPartial, 'incomplete close 幂等不重复写 revision')
+  // Q4 消费者一致：completed 的 resume 不得再说「Selected checks passed」或推荐写。
+  r = await control.handle({ workspace_dir: WS, task_id: 't_done', action: 'resume' })
+  assert(!r.allowed_actions.includes('code_patch') && /completed normally/i.test(r.observation.next_step || ''), 'completed resume 只读且明确正常关闭（得 ' + JSON.stringify({ a: r.allowed_actions, n: r.observation.next_step }) + '）')
+  r = await control.handle({ workspace_dir: WS, task_id: 't_partial', action: 'resume' })
+  assert(!r.allowed_actions.includes('code_patch') && /INCOMPLETE/.test(r.observation.next_step || ''), 'incomplete resume 明确 INCOMPLETE 且不推荐写（得 ' + JSON.stringify({ a: r.allowed_actions, n: r.observation.next_step }) + '）')
+  r = await control.handle({ workspace_dir: WS, task_id: 't_done', action: 'cancel' })
+  assert(r.error === 'task_terminal', 'completed 不允许 cancel 改写（得 ' + JSON.stringify(r.error) + '）')
+  r = await control.handle({ workspace_dir: WS, task_id: 't_done', action: 'switch_route', route: 'review' })
+  assert(r.error === 'task_terminal', 'completed 不允许 switch_route（得 ' + JSON.stringify(r.error) + '）')
+
+  // 工具参数不能自授豁免
+  mkTask('t_waive', { operations: [patchOp], evidence: [], result_kind: 'partial' })
+  r = await control.handle({ workspace_dir: WS, task_id: 't_waive', action: 'complete', force: true })
+  assert(r.error === 'invalid_input' && /cannot be waived/.test(r.message || ''), 'force 参数不得豁免验证（得 ' + JSON.stringify(r) + '）')
+  assert(store.getTask(WS, 't_waive').lifecycle === 'active', '豁免尝试不改 lifecycle')
+
+  // B04-R4：当前 revision 的适用证据 → 正常关闭（verification=validated）。
+  const currentHash = h(readFileSync(join(WS, F), 'utf-8'))
+  const patchOpNow = { ...patchOp, result_file_hash: currentHash }
+  // V1：只有当前 goal_revision、且 depends_on 覆盖全部写入文件的 verify_pipeline 证据才算数。
+  const normalEvidence = { ...evidence, depends_on: [{ file: F, hash: currentHash }] }
+  mkTask('t_normal', { result_kind: 'validated', validated_goal_revision: 1, goal_revision: 1, operations: [patchOpNow], evidence: [normalEvidence] })
+  r = await control.handle({ workspace_dir: WS, task_id: 't_normal', action: 'complete' })
+  assert(r.observation.completed === true && r.observation.closure_outcome === 'normal' && r.observation.verification === 'validated', '当前 validated 证据 → 正常关闭（得 ' + JSON.stringify(r.observation) + '）')
+  assert(Array.isArray(r.observation.verification_kinds) && r.observation.verification_kinds.includes('test'), '正常关闭带 verification_kinds=test')
+
+  // B04-R1：live job 单独阻断；indeterminate 效果单独阻断。
+  mkTask('t_livejob', { operations: [], evidence: [], result_kind: 'analysis_only' })
+  const jobs = await import(pathToFileURL(join(__dirname, '..', 'workflow', 'jobs.js')).href)
+  const live = jobs.startJob({ workspaceDir: WS, task_id: 't_livejob', kind: 'check', run: ({ signal }) => new Promise(res => { signal.addEventListener('abort', () => res({ ok: false, cancelled: true })); setTimeout(() => res({ ok: true }), 8000) }) })
+  r = await control.handle({ workspace_dir: WS, task_id: 't_livejob', action: 'complete' })
+  assert(r.observation.closed === false && (r.observation.pending_jobs || []).length === 1, 'live job 阻断 complete（得 ' + JSON.stringify(r.observation) + '）')
+  assert(store.getTask(WS, 't_livejob').lifecycle === 'active', 'live job 阻断不改 lifecycle')
+  await jobs.cancelJob(WS, live.job_id)
+
+  mkTask('t_effect_unknown', { operations: [{ operation_id: 'op_i2', kind: 'patch', state: 'indeterminate', file: F, request_id: 'rq_i2' }], evidence: [], result_kind: 'partial' })
+  r = await control.handle({ workspace_dir: WS, task_id: 't_effect_unknown', action: 'complete' })
+  assert(r.observation.closed === false && r.observation.effect_unknown === true, '未知写入效果阻断 complete（得 ' + JSON.stringify(r.observation) + '）')
+  assert(store.getTask(WS, 't_effect_unknown').lifecycle === 'active', '未知效果阻断不改 lifecycle')
+
+  // B04-R3：CAS/revision 失败不得返回 completed。
+  mkTask('t_cas', { operations: [], evidence: [], result_kind: 'analysis_only' })
+  r = await control.handle({ workspace_dir: WS, task_id: 't_cas', action: 'complete', expected_state_revision: 99 })
+  assert(r.error === 'revision_conflict', 'complete revision 冲突 → revision_conflict（得 ' + JSON.stringify(r.error) + '）')
+  assert(store.getTask(WS, 't_cas').lifecycle === 'active', 'CAS 失败不虚报 completed')
+
+  // B04-R2：complete 与新写登记共享同一个 CAS 域，只能一个赢。
+  mkTask('t_race', { operations: [], evidence: [], result_kind: 'analysis_only' })
+  const raceBase = store.getTask(WS, 't_race')
+  const completePromise = control.handle({ workspace_dir: WS, task_id: 't_race', action: 'complete', expected_state_revision: raceBase.revision })
+  const writeCas = store.updateTaskCas(WS, 't_race', raceBase.revision, (t) => {
+    t.operations = [...(t.operations || []), { operation_id: 'op_race', kind: 'patch', state: 'running', file: F }]
+    return { type: 'operation', data: { operation: { operation_id: 'op_race', kind: 'patch', state: 'running', file: F } } }
+  })
+  const raceComplete = await completePromise
+  const winners = [writeCas.ok === true, raceComplete.ok === true].filter(Boolean).length
+  assert(winners === 1, 'complete 与写登记只能一个成功（得 ' + JSON.stringify({ write: writeCas.ok, complete: raceComplete.ok }) + '）')
+  if (writeCas.ok) assert(raceComplete.error === 'revision_conflict', '写登记先提交 → complete 必须拒绝')
+  else assert(store.getTask(WS, 't_race').lifecycle === 'completed', 'complete 先提交 → 写登记必须被 CAS 拒绝')
+
+  // B04-R7/R9/R10：incomplete close 后写入拒绝、重复关闭幂等、恢复资产保留、旧消费者不误报正常完成。
+  mkTask('t_closed_assets', { operations: [patchOp], evidence: [], result_kind: 'partial' })
+  const beforeAssets = store.getTask(WS, 't_closed_assets')
+  r = await control.handle({ workspace_dir: WS, task_id: 't_closed_assets', action: 'complete', closure_mode: 'incomplete', reason: 'handoff without verification' })
+  assert(r.observation.completed === false && r.observation.normally_completed === false && /INCOMPLETE/.test(r.observation.summary || ''), 'B04-R10：incomplete close 不冒充正常完成')
+  const closedAssets = store.getTask(WS, 't_closed_assets')
+  assert(closedAssets.lifecycle === 'completed' && closedAssets.completion?.closure_outcome === 'incomplete', 'B04-R10：持久化 incomplete，不暗改 completed 历史语义')
+  assert(closedAssets.materials.length === beforeAssets.materials.length && closedAssets.evidence.length === beforeAssets.evidence.length && closedAssets.operations.length === beforeAssets.operations.length, 'B04-R9：关闭不删恢复资产/旧材料')
+  const guard = shared.assertTaskWritable(closedAssets)
+  assert(guard && guard.error === 'task_terminal', 'B04-R7：关闭后新写入被拒绝（得 ' + JSON.stringify(guard && guard.error) + '）')
+  const closedRev = closedAssets.revision
+  r = await control.handle({ workspace_dir: WS, task_id: 't_closed_assets', action: 'complete' })
+  assert(r.observation.idempotent === true && r.observation.completed === false && r.observation.closure_outcome === 'incomplete', 'B04-R7：重复关闭幂等且保持 incomplete')
+  assert(store.getTask(WS, 't_closed_assets').revision === closedRev, 'B04-R7：重复关闭不重复写 revision')
+
+  mkTask('t_pending_c', { operations: [{ operation_id: 'op_pc', kind: 'patch', state: 'prepared', file: F }], evidence: [], result_kind: 'partial' })
+  r = await control.handle({ workspace_dir: WS, task_id: 't_pending_c', action: 'complete' })
+  assert(r.observation.completed === false && r.observation.blocked_by.length === 1, 'pending op 阻断 complete（得 ' + JSON.stringify(r.observation) + '）')
+  assert(store.getTask(WS, 't_pending_c').lifecycle === 'active', 'pending 阻断不改 lifecycle')
+
+  mkTask('t_cancelled_c', { operations: [], evidence: [] })
+  await control.handle({ workspace_dir: WS, task_id: 't_cancelled_c', action: 'cancel' })
+  r = await control.handle({ workspace_dir: WS, task_id: 't_cancelled_c', action: 'complete' })
+  assert(r.error === 'task_terminal', 'cancelled → complete 拒绝 task_terminal（得 ' + JSON.stringify(r.error) + '）')
+
+  writeFileSync(join(WS, F), 'alpha drift after validation\n')
+  mkTask('t_stale_c', { result_kind: 'validated', validated_goal_revision: 1, goal_revision: 1, operations: [patchOp], evidence: [] })
+  r = await control.handle({ workspace_dir: WS, task_id: 't_stale_c', action: 'complete' })
+  assert(r.observation.closed === false && r.observation.verification === 'unverified', 'stale validated 不得正常 complete（得 ' + JSON.stringify(r.observation) + '）')
+  r = await control.handle({ workspace_dir: WS, task_id: 't_stale_c', action: 'complete', closure_mode: 'incomplete', reason: 'stale evidence; handoff' })
+  assert(r.observation.closure_outcome === 'incomplete' && r.observation.verification === 'unverified', 'stale validated 只能 incomplete close，不得标 validated')
+  assert(store.getTask(WS, 't_stale_c').completion?.result_stale === true, 'stale completion 留痕 result_stale')
+}
+
 // ── 参数/鉴权/revision 错误 ──
 assert((await control.handle({ workspace_dir: WS, task_id: 't1', action: 'bogus' })).error === 'invalid_input', '未知 action')
 assert((await control.handle({ workspace_dir: WS, task_id: 'ghost', action: 'status' })).error === 'task_not_found', '未知 task')
 assert((await control.handle({ workspace_dir: join(TMP, 'other'), task_id: 't1', action: 'status' })).error === 'invalid_input', 'workspace 不存在')
 assert((await control.handle({ workspace_dir: WS, task_id: 't1', action: 'switch_route', route: 'review', expected_state_revision: 99 })).error === 'revision_conflict', 'revision 冲突')
+
+// ── DSH 体检 P3：cancel→reopen 后 abandoned 效果不得把任务锁死 ──
+// 正常关闭仍拒；incomplete + reason 放行并把未决效果记入 completion（不冒充正常完成）；无 reason 仍拒。
+{
+  mkTask('t_dead', { operations: [{ operation_id: 'op_ab', kind: 'patch', state: 'indeterminate', file: F, request_id: 'rq-ab', payload_hash: 'sha256:z' }], result_kind: 'partial' })
+  const c1 = await control.handle({ workspace_dir: WS, task_id: 't_dead', action: 'cancel', reason: 'probe' })
+  assert(c1.ok === true, 'complete 死局探针：cancel 放行（得 ' + JSON.stringify(c1.ok) + '）')
+  const c2 = await control.handle({ workspace_dir: WS, task_id: 't_dead', action: 'reopen', reason: 'probe' })
+  assert(c2.ok === true, 'complete 死局探针：reopen 成功（得 ' + JSON.stringify(c2.ok) + '）')
+  const n1 = await control.handle({ workspace_dir: WS, task_id: 't_dead', action: 'complete' })
+  assert(n1.observation?.closed === false && n1.observation?.closure_outcome === 'blocked', 'complete 死局：正常关闭仍被未决效果挡（得 ' + JSON.stringify(n1.observation?.closure_outcome) + '）')
+  assert(n1.next_action?.args?.closure_mode === 'incomplete', 'complete 死局：被挡回执须点名 incomplete 出口（得 ' + JSON.stringify(n1.next_action || null) + '）')
+  const n2 = await control.handle({ workspace_dir: WS, task_id: 't_dead', action: 'complete', closure_mode: 'incomplete' })
+  assert(n2.ok === false && (n2.error === 'missing_parameter' || n2.code === 'missing_parameter'), 'complete 死局：incomplete 无 reason 仍拒（得 ' + JSON.stringify(n2.error || n2.code) + '）')
+  const n3 = await control.handle({ workspace_dir: WS, task_id: 't_dead', action: 'complete', closure_mode: 'incomplete', reason: 'effects unverified after cancel probe' })
+  assert(n3.ok === true && n3.observation?.closed === true && n3.observation?.closure_outcome === 'incomplete', 'complete 死局：incomplete + reason 放行且 outcome=incomplete（得 ok=' + JSON.stringify(n3.ok) + ' outcome=' + JSON.stringify(n3.observation?.closure_outcome) + '）')
+  const tDead = store.getTask(WS, 't_dead')
+  assert(tDead?.completion?.unresolved?.includes('effect_review_unresolved'), 'complete 死局：completion.unresolved 记 effect_review_unresolved（得 ' + JSON.stringify(tDead?.completion?.unresolved) + '）')
+  assert((tDead?.completion?.unresolved_effects?.pending_operations || []).some(o => o.operation_id === 'op_ab') || (tDead?.completion?.unresolved_effects?.effect_review || []).some(o => o.operation_id === 'op_ab'), 'complete 死局：unresolved_effects 点名 op_ab（pending 或 effect_review）（得 ' + JSON.stringify(tDead?.completion?.unresolved_effects || null) + '）')
+}
+
+// Tier3：code_status 对不存在工作区返回 invalid_input（不得假装 0 任务空项目）
+{
+  const statusMod = await import(pathToFileURL(join(__dirname, '..', 'tools', 'tool-code-status', 'handler.js')).href)
+  const bad = await statusMod.handle({ workspace_dir: '/nonexistent-tier3-ws' })
+  assert(bad && bad.ok === false && (bad.error === 'invalid_input' || bad.code === 'invalid_input'), 'Tier3 code_status 不存在工作区 → invalid_input（得 ' + JSON.stringify(bad && (bad.error || bad.code)) + '）')
+}
 
 console.log(`\n=== test-s2-control: ${pass} passed, ${fail} failed ===`)
 process.exit(fail > 0 ? 1 : 0)

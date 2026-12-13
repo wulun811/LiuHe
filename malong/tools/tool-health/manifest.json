@@ -13,6 +13,15 @@
         "type": "boolean",
         "description": "Usage stats: calls, success rate, tokens saved"
       },
+      "detail": {
+        "type": "string",
+        "enum": ["full"],
+        "description": "Return all checks and full diagnostics; default is compact (PASS checks collapsed)."
+      },
+      "full": {
+        "type": "boolean",
+        "description": "Alias for detail='full'."
+      },
       "max_age_days": {
         "type": "number",
         "description": "For action='cleanup': prune workspace caches not accessed within this many days (default 14)."

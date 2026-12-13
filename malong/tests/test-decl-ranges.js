@@ -160,6 +160,7 @@ function stopTestDaemon() {
     }
   } catch { /* 已退出/无权限：不阻塞测试结论 */ }
   try { if (SOCK && existsSync(SOCK)) rmSync(SOCK, { force: true }) } catch {}
+  try { rmSync(`${SOCK}.lock`, { force: true }) } catch {} // 单实例锁文件（malong-parse 0.3.40+）：daemon 退出时有意不删，测试自己收
 }
 stopTestDaemon()
 process.exit(fail > 0 ? 1 : 0)

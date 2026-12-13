@@ -2,14 +2,14 @@
 // 附录 C 冲突状态机 + 附录 D write pipeline（锁/journal/原子写/写后同步重抽）
 // 单符号 replace_symbol / 亚符号 patch / 非代码降级（附录 E）
 
-import { join, basename, extname, dirname } from 'node:path'
+import { join, basename, extname, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync,
   openSync, closeSync, writeSync, unlinkSync, statSync, readdirSync, appendFileSync, utimesSync,
 } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { sha256 } from './hash-utils.js'
-import { validateFilePath, findClosestMatch } from './error-codes.js'
+import { validateFilePath, findClosestMatch, protectedPathErrorExtra, protectedUnreadableSegment } from './error-codes.js'
 // F16：与 edit_transaction 共用同一「最接近匹配」判据（error-codes.js 单一来源），
 // 让 patch 类失败也能指出「你大概想改哪一行」，而不是只回一句 not found。
 const _patchNotFoundError = (scopeText, oldStr, where) => ({
@@ -26,6 +26,16 @@ import { guardRealPath } from './path-guard.js'
 import { extractSignatureLine, langOf } from './symbol-anchors.js'
 import { checkFileStaleness } from './staleness.js'
 import { countOccurrences, makeSimpleDiff, applyReplace, applyBodyEdit, applyInsertAfter, checkBracketBalance } from './write-edit.js'
+
+// 0.7.3 复验 P2：工作区内绝对路径在写入口归一回相对——read_ref 的 canonical 可能是历史落账的
+// 绝对路径（修复前 code_read 直接采用 locator.file_path），读得、写不得的翻脸只会困在出口。区外绝对原样返回，
+// 由 validateFilePath 以 path_traversal/absolute_path 明确拒绝（不开区外写入面）。
+function normalizeInWorkspacePath(fp, workspaceDir) {
+  if (typeof fp !== 'string' || !fp || !workspaceDir || !isAbsolute(fp)) return fp
+  const rel = relative(resolve(workspaceDir), resolve(fp))
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) return fp
+  return rel
+}
 
 // R21-F06（2026-11-05 自用试用）：already_applied 幂等判据【唯一维护点】。
 // 旧实现在 code_patch 单写路径与 code_batch 组预检里各写了一份「new_string 在作用域内出现过」，
@@ -313,15 +323,17 @@ export async function writeSymbol(args, context) {
   if (!filePath) {
     return { success: false, error: { code: 'missing_parameter', message: 'locator.file_path is required (or provide a resolvable symbol_id)' }, trace_id }
   }
-  const pathCheck = validateFilePath(filePath)
+  filePath = normalizeInWorkspacePath(filePath, workspaceDir)
+  const allowProtectedPath = args?.allow_protected_path === true
+  const pathCheck = validateFilePath(filePath, undefined, { allowProtectedPath })
   if (!pathCheck.ok) {
-    return { success: false, error: { code: 'PATH_BLOCKED', message: pathCheck.detail }, trace_id }
+    return { success: false, error: { code: 'PATH_BLOCKED', message: pathCheck.detail, ...protectedPathErrorExtra(pathCheck) }, trace_id }
   }
   // r9(P2)：主写路径 realpath 守卫——validateFilePath 只查字符串，workspace 内 symlink 指向外部时
   // 字符串全通过 → 写穿仓库（edit_transaction 有守卫而 write_symbol 没有的不对称洞）
-  const guardW = guardRealPath(workspaceDir, filePath)
+  const guardW = guardRealPath(workspaceDir, filePath, { allowProtectedPath })
   if (guardW.blocked) {
-    return { success: false, error: { code: 'PATH_BLOCKED', message: guardW.detail }, trace_id }
+    return { success: false, error: { code: 'PATH_BLOCKED', message: guardW.detail, ...protectedPathErrorExtra(guardW) }, trace_id }
   }
 
   const absPath = join(workspaceDir, filePath)
@@ -390,6 +402,9 @@ export async function writeSymbol(args, context) {
   // WP08R-3 A2：dry-run 预览免 base（预览不落盘——允许先看 diff/校验，再决定是否读文件；apply 仍强制，下方闸门只对 dryRun=false 生效）
   if (!baseVersion && !force && !createMode && !dryRun) {
     lock.release()
+    // 0.7.4 复验 P2：受保护且不可读不可达 read_ref（.env/.pem/.key/node_modules 等，模板除外）——
+    // 「先去读」是死路（读入口硬拦），直接点名双确认组合，不给 code_read next_action。
+    const protSeg = protectedUnreadableSegment(filePath)
     return {
       success: false,
       error: {
@@ -397,9 +412,14 @@ export async function writeSymbol(args, context) {
         conflict_type: 'NO_BASE',
         // 文案不得出现 read_symbol：handler 层会把该词全局改成 code_read（dogfood-050 P3），
         // 一改就变成“code_read 没有 read_ref”——事实相反，且与本修正要解决的问题同型。
-        message: 'base_version is required for the first write of each file: supply a base from a prior read of that file (a read returns the file version / read_ref).',
-        suggestion: 'Read that file first (the read returns the version to pass as base_version / read_ref), then retry the same write.',
-        next_action: { tool: 'read_symbol', params: { locator: { file_path: filePath } } },
+        message: protSeg
+          ? 'base_version is required for the first write of each file, but this file is under a protected segment and is not readable, so no base can be obtained by reading it.'
+          : 'base_version is required for the first write of each file: supply a base from a prior read of that file (a read returns the file version / read_ref).',
+        suggestion: protSeg
+          ? 'Retry the same write with allow_protected_path=true and allow_unsafe_no_base=true (the file stays unreadable; both confirmations together unlock it).'
+          : 'Read that file first (the read returns the version to pass as base_version / read_ref), then retry the same write.',
+        ...(protSeg ? { protected_segment: protSeg.name, confirmable: protSeg.confirmable } : {}),
+        ...(protSeg ? {} : { next_action: { tool: 'read_symbol', params: { locator: { file_path: filePath } } } }),
       },
       trace_id,
     }
@@ -917,18 +937,24 @@ export async function writeSymbols(args, context) {
   for (const w of writes) {
     // 11#3：兼容 schema 文档的 locator.file_path——旧实现只认根级 file_path，
     // 按 schema 传 locator.file_path 会误报 missing_parameter
-    const fp = w?.file_path || w?.locator?.file_path
-    if (!fp) {
+    const fpRaw = w?.file_path || w?.locator?.file_path
+    if (!fpRaw) {
       return { success: false, error: { code: 'missing_parameter', message: 'each write requires file_path (root-level or locator.file_path)' }, trace_id }
     }
-    const pathCheck = validateFilePath(fp)
+    const fp = normalizeInWorkspacePath(fpRaw, workspaceDir)
+    if (fp !== fpRaw) {
+      w.file_path = fp
+      if (w.locator && typeof w.locator === 'object') w.locator.file_path = fp
+    }
+    const allowProtectedPath = args?.allow_protected_path === true || w?.allow_protected_path === true
+    const pathCheck = validateFilePath(fp, undefined, { allowProtectedPath })
     if (!pathCheck.ok) {
-      return { success: false, error: { code: 'PATH_BLOCKED', message: pathCheck.detail }, trace_id }
+      return { success: false, error: { code: 'PATH_BLOCKED', message: pathCheck.detail, ...protectedPathErrorExtra(pathCheck) }, trace_id }
     }
     // r9(P2)：批量主写路径同样补 realpath 守卫
-    const guardW = guardRealPath(workspaceDir, fp)
+    const guardW = guardRealPath(workspaceDir, fp, { allowProtectedPath })
     if (guardW.blocked) {
-      return { success: false, error: { code: 'PATH_BLOCKED', message: guardW.detail }, trace_id }
+      return { success: false, error: { code: 'PATH_BLOCKED', message: guardW.detail, ...protectedPathErrorExtra(guardW) }, trace_id }
     }
     if (!groups.has(fp)) groups.set(fp, [])
     groups.get(fp).push(w)
@@ -1009,6 +1035,7 @@ export async function writeSymbols(args, context) {
       let lines = content.split('\n')
       const appliedEdits = [] // {endLine(原文件坐标), delta}——偏移只对位于先前编辑点之后的符号生效
       let firstReal = true
+      let fileChangedInBatch = false // DSH 体检 P0：批内已有真实写入改过 lines 后，后续 patch 不得再走 already_applied 短路
       const groupItems = groups.get(fp)
       const groupResults = []
       const groupTargets = new Set() // live 审查 H1：同批同符号重复编辑检测
@@ -1065,14 +1092,14 @@ export async function writeSymbols(args, context) {
         if (w?.content && symbol && range && editMode !== 'insert_after_symbol') {
           const scopeText = boundary === 'body' ? lines.slice(range[0], range[1]).join('\n') : lines.slice(range[0] - 1, range[1]).join('\n')
           if (scopeText.trim() === w.content.trim()) {
-            groupResults.push({ file_path: fp, symbol_id: symbol.stable_id || null, edit_mode: editMode, status: 'already_applied', content: w.content })
+            groupResults.push({ file_path: fp, item_index: inputIndex, symbol_id: symbol.stable_id || null, edit_mode: editMode, status: 'already_applied', content: w.content })
             pipelineStep(pipeline, 'idempotency', 'ok', { status: 'already_applied', file: fp })
             continue
           }
-        } else if (editMode === 'patch' && w?.patch?.old_string) {
+        } else if (editMode === 'patch' && w?.patch?.old_string && !fileChangedInBatch) {
           const patchScope = symbol && range ? lines.slice(range[0] - 1, range[1]).join('\n') : lines.join('\n')
           if (patchLooksAlreadyApplied(patchScope, w.patch.old_string, w.patch.new_string)) {
-            groupResults.push({ file_path: fp, symbol_id: symbol?.stable_id || null, edit_mode: editMode, status: 'already_applied' })
+            groupResults.push({ file_path: fp, item_index: inputIndex, symbol_id: symbol?.stable_id || null, edit_mode: editMode, status: 'already_applied' })
             pipelineStep(pipeline, 'idempotency', 'ok', { status: 'already_applied', file: fp })
             continue
           }
@@ -1092,7 +1119,9 @@ export async function writeSymbols(args, context) {
         // 冲突判定：组内首个真实写项做 file-level（文件基线）；后续项仅符号级（文件已在批内变更）
         const itemBase = w?.base_version
         if (firstReal && !itemBase && !force && !isCreateGroup && !dryRun) {
-          failed = { file: fp, itemIndex: inputIndex, error: { code: 'VERSION_CONFLICT', conflict_type: 'NO_BASE', message: 'base_version is required for the first write of each file: supply a base from a prior read of that file (a read returns the file version / read_ref).', suggestion: 'Read that file first, then resubmit the SAME writes with the version / read_ref it returns.', next_action: { tool: 'read_symbol', params: { locator: { file_path: fp } } } } }
+          // 0.7.4 复验 P2：受保护不可读文件同单写口径——不给 code_read 死路 next_action，给双确认组合
+          const protSegB = protectedUnreadableSegment(fp)
+          failed = { file: fp, itemIndex: inputIndex, error: { code: 'VERSION_CONFLICT', conflict_type: 'NO_BASE', message: protSegB ? 'base_version is required for the first write of each file, but this file is under a protected segment and is not readable, so no base can be obtained by reading it.' : 'base_version is required for the first write of each file: supply a base from a prior read of that file (a read returns the file version / read_ref).', suggestion: protSegB ? 'Resubmit the SAME writes with allow_protected_path=true and allow_unsafe_no_base=true (top level); the file stays unreadable.' : 'Read that file first, then resubmit the SAME writes with the version / read_ref it returns.', ...(protSegB ? { protected_segment: protSegB.name, confirmable: protSegB.confirmable } : { next_action: { tool: 'read_symbol', params: { locator: { file_path: fp } } } }) } }
           break
         }
         if (firstReal && itemBase) {
@@ -1100,7 +1129,7 @@ export async function writeSymbols(args, context) {
           pipelineStep(pipeline, 'version_check', conflict.type === 'CLEAN' ? 'ok' : 'warn', { conflict: conflict.type, file: fp })
           const policy_ = CONFLICT_POLICY[conflict.type] || 'reject'
           if (policy_ === 'reject') {
-            failed = { file: fp, itemIndex: inputIndex, error: { code: 'VERSION_CONFLICT', conflict_type: conflict.type, message: `base_version mismatch: ${conflict.type} (read the FILE once — symbol reads do not establish a file base)`, suggestion: 'Read the FILE (file_path) once, then resubmit the same writes with that read_ref.', next_action: { tool: 'read_symbol', params: { locator: { file_path: fp } } } } }
+            failed = { file: fp, itemIndex: inputIndex, error: { code: 'VERSION_CONFLICT', conflict_type: conflict.type, message: `base_version mismatch: ${conflict.type} (the file changed since your base; symbol reads do return a file version, but this base is stale)`, suggestion: 'If you wrote this file yourself, reuse the write_read_refs (wbase_*) from that write; otherwise read the FILE (file_path) again and resubmit with its read_ref. Do not rebase automatically.', next_action: { tool: 'read_symbol', params: { locator: { file_path: fp } }, note: 'file-level read; symbol reads also return file_version, but this base is stale' } } }
             break
           }
         } else if (!firstReal && itemBase?.symbol) {
@@ -1125,9 +1154,10 @@ export async function writeSymbols(args, context) {
         if (itemResult.error) { failed = { file: fp, itemIndex: inputIndex, error: itemResult.error }; break }
         firstReal = false
         lines = itemResult.lines
+        if (itemResult.status !== 'already_applied') fileChangedInBatch = true
         if (itemResult.delta) appliedEdits.push({ endLine: symbol ? symbol.end_line : null, delta: itemResult.delta })
         if (itemResult.diff) allDiffs.push({ file: fp, diff: itemResult.diff })
-        groupResults.push({ file_path: fp, symbol_id: symbol?.stable_id || null, edit_mode: editMode, status: itemResult.status, content: w.content, ...(itemResult.warning ? { warning: itemResult.warning } : {}) })
+        groupResults.push({ file_path: fp, item_index: inputIndex, symbol_id: symbol?.stable_id || null, edit_mode: editMode, status: itemResult.status, content: w.content, ...(itemResult.warning ? { warning: itemResult.warning } : {}) })
       }
       if (failed) {
         if (allOrNothing) break
@@ -1371,9 +1401,11 @@ function applyBatchItem(lines, range, w, symbol, editMode, boundary, preserveDec
     }
     const occurrences = countOccurrences(scopeContent, oldString)
     if (occurrences === 0) {
-      if (newString && countOccurrences(scopeContent, newString) > 0) {
-        return { lines, status: 'already_applied' }
-      }
+      // DSH 体检 P0（静默丢写）：旧实现「new_string 出现过即 already_applied」比单发路径
+      // （writeSymbol 的 patchLooksAlreadyApplied 收紧判据）宽松——old_string 不存在、
+      // new_string 只是恰好在别处出现时整条被静默跳过，all_or_nothing 却报成功。
+      // 幂等短路只在上游预检成立（patchLooksAlreadyApplied 同判据 + 批内文件未被改过）；
+      // 到这里一律按未找到报错，报错比假成功安全。
       return { error: _patchNotFoundError(scopeContent, oldString, symbol ? 'symbol body' : 'file') }
     }
     if (occurrences > 1) {

@@ -97,9 +97,12 @@ assert(r.error === 'service_unavailable', 'code_task 无 service → service_una
 // ── code_task 成功：候选含 stable_id ──
 const t = await taskMod.handle({ workspace_dir: TMP, goal: 'which admin login handles empty password', target: { symbol: 'login' } }, ctx)
 assert(t.ok === true && !!t.task?.task_id, 'code_task 成功返回 task_id')
-assert(Array.isArray(t.allowed_actions) && t.allowed_actions.includes('code_read'), 'code_task allowed_actions 含 code_read')
+assert(Array.isArray(t.allowed_actions) && t.allowed_actions.includes('code_read'), 'code_task allowed_actions 旧别名仍含 code_read')
+assert(Array.isArray(t.recommended_actions) && t.recommended_actions.includes('code_read'), 'code_task recommended_actions 含 code_read')
 assert(/NOT (a )?permissions?/i.test(t.actions_note || ''), `code_task actions_note 澄清 allowed_actions 非权限清单（得 ${t.actions_note}）`)
 assert(t.observation.candidates.length >= 1 && t.observation.candidates.some(c => c.symbol_id), 'code_task 候选含 symbol_id')
+assert(t.observation.timings && Number.isFinite(t.observation.timings.total_ms) && t.observation.timings.total_ms >= 0, `A03 code_task timings.total_ms 可见（得 ${JSON.stringify(t.observation.timings)}）`)
+assert(Number.isFinite(t.observation.timings.index_ms) && Number.isFinite(t.observation.timings.candidates_ms), 'A03 code_task index/candidates 分段可见')
 assert(t.next_action && t.next_action.tool === 'code_read' && t.next_action.args?.locator && (t.next_action.args.locator.symbol_id || t.next_action.args.locator.file_path), '13-C code_task 候选 → next_action=code_read（得 ' + JSON.stringify(t.next_action || null) + '）')
 assert(/code_batch/.test(t.next_action.note || '') && /ONE code_batch/.test(t.next_action.note || ''), 'WP08R-2 G1 code_task note 教批量（得 ' + (t.next_action.note || '') + '）')
 assert(t.observation.file_groups && t.observation.file_groups.reduce((s, g) => s + g.count, 0) === t.observation.candidates.length, '13-D file_groups 按文件聚合且总数一致（得 ' + JSON.stringify(t.observation.file_groups || null) + '）')
@@ -135,7 +138,10 @@ r = await readMod.handle({ workspace_dir: TMP }, ctx)
 assert(r.error === 'missing_parameter', 'code_read 缺 task_id → missing_parameter')
 r = await readMod.handle({ workspace_dir: TMP, task_id: 'task_ghost' }, ctx)
 assert(r.error === 'task_not_found', 'code_read 未知 task_id → task_not_found')
-assert(/Re-use an active task in this workspace \(task_/.test(r.suggestion || ''), `WP08R-5 P4：未知 task_id 附活跃任务候选（得 ${r.suggestion}）`)
+assert(r.next_action?.tool === 'code_status' && r.next_action.args?.workspace_dir === TMP, `A02：task_not_found 给 code_status 列表 next_action（得 ${JSON.stringify(r.next_action)}）`)
+assert(r.next_action?.requires_input === false, 'Q3：workspace_dir 已知的列表入口是 ready next_action（requires_input=false）')
+assert(r.task_hint === undefined, 'Q3：无可信权限隔离时不枚举 task_hint（得 ' + JSON.stringify(r.task_hint) + '）')
+assert(/does not choose one for you/.test(r.suggestion || ''), `Q3：未知 task 不自动选择/替换（得 ${r.suggestion}）`)
 r = await readMod.handle({ workspace_dir: TMP, task_id: taskId, expected_state_revision: 99, locator: { file_path: 'src/admin.js', name: 'login' } }, ctx)
 assert(r.error === 'revision_conflict', 'code_read revision 冲突 → revision_conflict')
 r = await readMod.handle({ workspace_dir: TMP, task_id: taskId }, ctx)
@@ -146,7 +152,7 @@ r = await readMod.handle({ workspace_dir: TMP, task_id: taskId, locator: { file_
 assert(r.ok === false && (r.code === 'SYMBOL_NOT_FOUND' || r.error === 'SYMBOL_NOT_FOUND'), 'code_read 透传 read_symbol 错误码 SYMBOL_NOT_FOUND')
 r = await readMod.handle({ workspace_dir: join(TMP, 'other'), task_id: taskId, locator: { file_path: 'src/admin.js', name: 'login' } }, ctx)
 assert(r.error === 'task_not_found', 'code_read 跨 workspace → task_not_found（状态按 ws 命名空间隔离）')
-assert(/do not invent a task_id/.test(r.suggestion || ''), `WP08R-5 P4：无活跃任务 → 明确禁止编造 + 引导 code_task（得 ${r.suggestion}）`)
+assert(/does not choose one for you/.test(r.suggestion || '') && /code_task/.test(r.suggestion || ''), `Q3：未知 task 不自动选择 + 引导 code_task（得 ${r.suggestion}）`)
 // R21-F10（2026-11-05 真机轨迹复盘）：B 池 14 天 20 次 task_not_found 里没有一条是编造 id，
 // 全部是"任务不在当前状态目录"。文案必须点出这条最常见成因，否则用户会一直以为是自己写错 id。
 assert(/MALONG_STATE_DIR/.test(r.suggestion || ''),
@@ -411,9 +417,19 @@ if (prevState === undefined) delete process.env.MALONG_ENTRY_STATE; else process
   const tBulk = await taskMod.handle({ workspace_dir: TMP, goal: 'bulkWidget update', target: { symbol: 'bulkWidget' } }, ctx)
   assert(tBulk.ok === true && (tBulk.observation?.candidates || []).length === 8, `A4 首屏 8 条（得 ${(tBulk.observation?.candidates || []).length}）`)
   assert(tBulk.observation?.candidates_total >= 12 && tBulk.observation?.candidates_truncated === true, `A4 截断透明（得 total=${tBulk.observation?.candidates_total}, truncated=${tBulk.observation?.candidates_truncated}）`)
+  assert(tBulk.observation?.candidates_shown === tBulk.observation?.candidates?.length, `A4 shown 与数组长度一致（得 shown=${tBulk.observation?.candidates_shown}, len=${tBulk.observation?.candidates?.length}）`)
   assert(/Showing top 8 of \d+ candidate/.test(tBulk.observation?.summary || ''), `A4 summary 明示截断（得 ${tBulk.observation?.summary}）`)
+  assert(!/8 candidate symbol\(s\) considered/.test(tBulk.observation?.summary || ''), `trial2 截断时首句不再把 shown 8 说成 considered 总数（得 ${tBulk.observation?.summary}）`)
   const tFew = await taskMod.handle({ workspace_dir: TMP, goal: 'which admin login handles empty password', target: { symbol: 'login' } }, ctx)
   assert(!tFew.observation?.candidates_truncated && tFew.observation?.candidates_total === undefined, 'A4 未截断时不加噪声字段（得 ' + JSON.stringify({ total: tFew.observation?.candidates_total, truncated: tFew.observation?.candidates_truncated }) + '）')
+}
+
+// ── trial2：首位只靠 search_terms 假设词命中（目标措辞零重合）不得标 high ──
+{
+  const tHyp = await taskMod.handle({ workspace_dir: TMP, goal: 'frobnicate the wobble', search_terms: ['login'] }, ctx)
+  assert(tHyp.observation?.candidates?.[0]?.name === 'login', `trial2 假设词命中仍可达（得 ${tHyp.observation?.candidates?.[0]?.name}）`)
+  assert(tHyp.observation?.candidates_confidence !== 'high', `trial2 仅假设词命中的首位不标 high（得 ${tHyp.observation?.candidates_confidence}）`)
+  assert(/search_terms hypotheses/.test(tHyp.observation?.summary || ''), `trial2 置信度说明点名假设词来源（得 ${tHyp.observation?.summary}）`)
 }
 
 // ── R15（2026-10-30 重启后真机试用）：有 token 但都 <6 字符 → 不得说「没有 token」 ──

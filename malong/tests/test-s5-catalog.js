@@ -118,7 +118,11 @@ const CLASSIC_GOLDEN_NAMES = ['active_todos','call_chain','code_quality','code_r
 // F5（2026-10-18 Windows 复核）有意识变更：repo_map manifest 声明 page/page_size/prefix（handler 早已接受，
 //   但 schema 未公开 → 「实现接受、模型看不见」）。参数只增不减，原有语义不变；golden 随之更新。
 // 0.5.28 有意识变更：edit_transaction 描述改中性表述（classic-44 冻结合同按流程显式重生），golden 随之更新。
-const CLASSIC_GOLDEN_HASH = 'sha256:71861fcb377af10905a45cefbd5a03a11a182959bd1ae8376bbf3c0b682bc618'
+// 2026-12-04（graph UX 修复批）：health manifest 新增 detail/full 两个可选参数；classic 44 仍为 44 项，字节集显式变更。
+// trial2（2026-12-11）有意识变更：reindex 描述改 graph 口径（入口自动索引 + invoke_capability 出口；schema 不变，contract 按流程重生）——golden 随之更新。
+// 2026-12-13（受保护路径确认 + 复验 P2）有意识变更：edit_transaction/edit_batch/write_symbol/write_symbols
+//   manifest 新增 allow_protected_path（edit_batch 另加 base_version）——classic 44 仍为 44 项，golden 随之更新。
+const CLASSIC_GOLDEN_HASH = 'sha256:4181f81f06eec792ab6f19f425b7065e2df0ab6e3a77434aba80ed98aa1f8671'
 function classicManifests() {
   const rows = []
   for (const d of readdirSync(TOOLS_DIR)) {

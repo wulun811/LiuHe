@@ -101,7 +101,8 @@
                 <p class="text-sm leading-6" style="color:#b0b0b0">
                     两种安装方式都内置 Rust 解析二进制，MCP 服务器启动时<span class="text-white">自动拉起</span>，无需手动启动。<br>
                     Linux / macOS 通过 Unix socket（默认 <span class="font-mono" style="color:#e8b86e">/tmp/malong-parse-$(id -u).sock</span>）通信；Windows 走 TCP <span class="font-mono" style="color:#e8b86e">127.0.0.1:31001</span>，服务器会自动拉起 <span class="font-mono">malong-parse.exe</span>。<br>
-                    路径与二进制可用 <span class="font-mono" style="color:#e8b86e">MALONG_SOCKET</span> / <span class="font-mono" style="color:#e8b86e">MALONG_PORT</span> / <span class="font-mono" style="color:#e8b86e">MALONG_PARSE_BIN</span> 覆盖（见<a href="#env" class="hover:text-white transition-colors" style="color:#dc9940">环境变量</a>）。
+                    路径与二进制可用 <span class="font-mono" style="color:#e8b86e">MALONG_SOCKET</span> / <span class="font-mono" style="color:#e8b86e">MALONG_PORT</span> / <span class="font-mono" style="color:#e8b86e">MALONG_PARSE_BIN</span> 覆盖（见<a href="#env" class="hover:text-white transition-colors" style="color:#dc9940">环境变量</a>）。<br>
+                    <span class="text-white">守护进程自己管自己的退出</span>（malong-parse 0.3.40+）：默认 socket 是每用户一个的常驻共享服务；设了 <span class="font-mono" style="color:#e8b86e">MALONG_SOCKET</span> 的私有 socket 随用随退——最后一个连接断开并空闲 <span class="font-mono" style="color:#e8b86e">MALONG_PARSE_IDLE_EXIT_SECS</span>（默认 10 秒）后退出，启动它的进程消失且没有连接在用时立即退出；想常驻就设为 <span class="font-mono" style="color:#e8b86e">0</span>。
                 </p>
             </div>
         </section>
@@ -250,6 +251,8 @@ pkill -f "dsh web"; dsh web --port 3456 --host 0.0.0.0 --trusted-host &lt;LAN IP
                         <tr style="border-bottom:1px solid rgba(255,255,255,0.04)"><td class="px-5 py-3" style="color:#93c5fd">MALONG_PORT</td><td class="px-5 py-3">31001</td><td class="px-5 py-3">解析守护进程 TCP 端口（Windows）</td></tr>
                         <tr style="border-bottom:1px solid rgba(255,255,255,0.04)"><td class="px-5 py-3" style="color:#93c5fd">MALONG_PARSE_BIN</td><td class="px-5 py-3">内置 / PATH</td><td class="px-5 py-3">自动拉起守护进程时使用的二进制</td></tr>
                         <tr style="border-bottom:1px solid rgba(255,255,255,0.04)"><td class="px-5 py-3" style="color:#93c5fd">MALONG_PARSE_MODE</td><td class="px-5 py-3">rust-service</td><td class="px-5 py-3">解析传输方式，当前版本仅支持 rust-service</td></tr>
+                        <tr style="border-bottom:1px solid rgba(255,255,255,0.04)"><td class="px-5 py-3" style="color:#93c5fd">MALONG_SKIP_STATE_MIGRATION</td><td class="px-5 py-3">未设</td><td class="px-5 py-3">设为 1 跳过启动时旧状态迁移（应急逃生；旧目录原样不动）</td></tr>
+                        <tr style="border-bottom:1px solid rgba(255,255,255,0.04)"><td class="px-5 py-3" style="color:#93c5fd">MALONG_PARSE_IDLE_EXIT_SECS</td><td class="px-5 py-3">私有 socket 10 / 默认 socket 0</td><td class="px-5 py-3">最后一个客户端断开后守护进程还保留多少秒；0 = 常驻（0.3.40 之前的行为）。需要 malong-parse 0.3.40+，旧二进制忽略</td></tr>
                         <tr><td class="px-5 py-3" style="color:#93c5fd">MALONG_WS_GC_DAYS</td><td class="px-5 py-3">14</td><td class="px-5 py-3">health cleanup 修剪闲置工作区缓存的天数阈值；0 禁用</td></tr>
                         <tr style="border-bottom:1px solid rgba(255,255,255,0.04)"><td class="px-5 py-3" style="color:#93c5fd">MALONG_INTERFACE</td><td class="px-5 py-3">graph（六合线）</td><td class="px-5 py-3">默认即六合线 13 个工具（4 个读入口 + 8 个状态化入口 + edit_transaction）；设为 classic 得经典全量 44，设为 diagnostic 得分析器档 18</td></tr>
                         <tr><td class="px-5 py-3" style="color:#93c5fd">MALONG_ENTRY_STATE</td><td class="px-5 py-3">（默认开）</td><td class="px-5 py-3">状态层默认放行（与显式 1 等价）；设为 0 则退回只读 5 工具（graph 档不带状态机）</td></tr>

@@ -55,6 +55,9 @@ pub struct ServerState {
     pub exe_size: Option<u64>,
     pub exe_mtime_ms: Option<u64>,
     pub build_commit: &'static str,
+    // 生命周期状态（lifecycle.rs）：health RPC 透出 mode / 空闲阈值 / 在用连接数 / 启动者，
+    // 让「同路径是否恒为 1 个 listener」「daemon 该不该退」能从 health 直接看出来
+    pub lifecycle: Option<Arc<crate::lifecycle::Lifecycle>>,
 }
 
 impl ServerState {
@@ -75,6 +78,7 @@ impl ServerState {
             exe_size,
             exe_mtime_ms,
             build_commit: option_env!("MALONG_GIT_COMMIT").unwrap_or("unknown"),
+            lifecycle: None,
         }
     }
 }
@@ -391,6 +395,7 @@ fn dispatch(decoded: DecodedRequest, state: &ServerState) -> Response {
                 "exe_size": state.exe_size,
                 "exe_mtime_ms": state.exe_mtime_ms,
                 "build_commit": state.build_commit,
+                "lifecycle": state.lifecycle.as_ref().map(|l| l.health()).unwrap_or(serde_json::Value::Null),
                 "uptime": uptime,
                 "parsers_loaded": state.parser_pool.supported_languages(),
                 "requests_served": count,

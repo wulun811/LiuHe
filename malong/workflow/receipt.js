@@ -23,9 +23,19 @@ export function serializeReceipt(input = {}) {
   const files = Array.isArray(input.files) ? input.files : []
   // WP04 体验修正（live MCP 实测）：回读声明必须与实际一致——writeSymbol/writeSymbols 路径
   // 已强制回读（批 C），这些 surface 传 readback:'enforced'；未回读的路径用默认声明，不冒充已验证
-  const readback = input.readback === 'enforced'
-    ? 'post-write read-back equality check is enforced on this path; a mismatch fails the write (READBACK_MISMATCH) and the operation is marked indeterminate'
-    : 'post-write read-back verification is not performed on this path (declared, not implied)'
+  // Q5：readback 必须可判读，不能把「没读」和「读回不一致」都写成 false。
+  // 调用方知道确切状态时传 readback_status；只给布尔时 true=passed，false=unknown（不猜）。
+  const validStatus = new Set(['passed', 'failed', 'not_attempted', 'unknown'])
+  const readbackStatus = validStatus.has(input.readback_status)
+    ? input.readback_status
+    : (input.readback_verified === true ? 'passed' : 'unknown')
+  const readback = readbackStatus === 'passed'
+    ? 'post-write read-back equality check passed on this path'
+    : readbackStatus === 'failed'
+      ? 'post-write read-back comparison failed on this path (external change observed)'
+      : readbackStatus === 'not_attempted'
+        ? 'post-write read-back verification was not attempted on this path (declared, not implied)'
+        : 'post-write read-back status is unknown on this path (not independent evidence of success)'
   return {
     receipt_version: RECEIPT_VERSION,
     kind: input.kind || 'unknown',
@@ -38,6 +48,7 @@ export function serializeReceipt(input = {}) {
     // R16k（2026-11-01）：回读已验证必须可判读。此前只给 limitations 里一段文字
     // （“enforced on this path”就是一句口号），上层（trace / 调用方）读不出“验过了”。
     // 仅当调用方明确给出布尔时带出，不给就不出现（不臆造）。
+    readback_status: readbackStatus,
     ...(typeof input.readback_verified === 'boolean' ? { readback_verified: input.readback_verified } : {}),
     result_kind: input.result_kind || 'partial',
     op_class: input.op_class || 'modify',

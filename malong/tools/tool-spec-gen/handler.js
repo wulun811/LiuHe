@@ -115,7 +115,7 @@ export async function handle(args, context) {
             : (e.kind === 'function' || e.kind === 'method') ? `${e.name}()` : `${e.name}`,
         })),
       },
-      next_step: exports.length > 0 ? 'To document behavior, read_symbol(file=..., name=...) per export.' : 'No top-level exports found.',
+      next_step: exports.length > 0 ? 'To document behavior, code_read(locator={file_path:<file>, name:<export>}) per export.' : 'No top-level exports found.',
     }
   } catch (e) {
     return makeError('spec_failed', `Spec generation failed: ${e.message}`, 'Ensure the workspace is indexed.')

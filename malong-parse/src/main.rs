@@ -9,6 +9,7 @@ use tokio::net::UnixListener;
 
 mod protocol;
 mod parser_pool;
+mod lifecycle;
 mod server;
 mod extract;
 mod simplify;
@@ -30,7 +31,7 @@ fn get_socket_path() -> PathBuf {
 #[cfg(unix)]
 fn get_pid_path() -> PathBuf {
     // Y002-S3：MALONG_SOCKET 隔离时 pid 文件跟随 socket 目录——测试 daemon 与 live daemon
-    // （同 UID）可共存，避免 check_existing_instance 误判 "already running"
+    // （同 UID）可共存（实例锁 {socket}.lock 同理，见 lifecycle.rs）
     if let Ok(p) = std::env::var("MALONG_SOCKET") {
         return PathBuf::from(format!("{}.pid", p));
     }
@@ -65,55 +66,79 @@ fn write_pid_file() -> std::io::Result<()> {
     Ok(())
 }
 
+// pid 文件只在退出时「属于自己」才删（remove_pid_file_if_mine）；Windows 不落 pid 文件，无事可做
+
+// 0.3.39 及以前的「单实例」只看 pid 文件（check_existing_instance）：文件丢失 / 被覆盖 /
+// 两个进程并发启动时形同虚设，之后还无条件 unlink 再 bind。现在由 lifecycle::claim_socket
+//（flock + 试连）负责，pid 文件只留给客户端的熔断重启用。
+
+// 退出时只删「自己的」pid 文件（见 lifecycle::remove_pid_file_matching）
 #[cfg(unix)]
-fn remove_pid_file() {
-    let pid_path = get_pid_path();
-    let _ = std::fs::remove_file(&pid_path);
+fn remove_pid_file_if_mine() {
+    lifecycle::remove_pid_file_matching(&get_pid_path(), std::process::id());
 }
 
+// Windows：pid 文件落盘为 no-op，退出时同样无事可做
 #[cfg(windows)]
-fn remove_pid_file() {}
+fn remove_pid_file_if_mine() {}
 
-// Windows：pid 文件落盘为 no-op，实例共存检查无意义（返回 false 允许启动）
-#[cfg(windows)]
-fn check_existing_instance() -> bool {
-    false
+/// 一次生命周期自检的结果。Blind = 看不清（stat 报了既不是「没了」也不是「换了人」的错）——
+/// 不下结论，但也不能永远不说。
+#[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))] // Windows 没有 socket 路径可查，Exit / Blind 不会被构造
+enum LifecycleTick {
+    Continue,
+    Exit(lifecycle::ExitReason),
+    Blind(String),
 }
 
+/// socket 路径还是不是自己的。没有基准（bind 后 stat 失败）时视为看不清。
 #[cfg(unix)]
-fn check_existing_instance() -> bool {
-    let pid_path = get_pid_path();
-    if let Ok(content) = std::fs::read_to_string(&pid_path) {
-        if let Ok(pid) = content.trim().parse::<u32>() {
-            if unsafe { libc::kill(pid as i32, 0) } == 0 && pid_belongs_to_malong(pid) {
-                return true;
+fn socket_tick(socket_path: &std::path::Path, own: Option<lifecycle::SocketIdentity>) -> LifecycleTick {
+    use lifecycle::{ExitReason, SocketPathState};
+    let Some(own) = own else {
+        return LifecycleTick::Blind(format!("no identity baseline for {:?} (stat after bind failed)", socket_path));
+    };
+    match lifecycle::check_socket_path(socket_path, own) {
+        SocketPathState::Own => LifecycleTick::Continue,
+        SocketPathState::Gone => LifecycleTick::Exit(ExitReason::SocketGone),
+        SocketPathState::TakenOver => LifecycleTick::Exit(ExitReason::SocketTakenOver),
+        SocketPathState::Unknown => LifecycleTick::Blind(format!("stat({:?}) failed with a transient error", socket_path)),
+    }
+}
+
+// 非 Unix：没有 socket 路径可查
+#[cfg(not(unix))]
+fn socket_tick() -> LifecycleTick {
+    LifecycleTick::Continue
+}
+
+/// 处理一次自检结果；返回 true = 该退出了。Blind 限流：持续失明每 60s 报一次——
+/// 每个周期都喊是刷屏，永远不喊是自检悄悄失效了没人知道。
+fn absorb_tick(
+    tick: LifecycleTick,
+    exit_reason: &mut Option<lifecycle::ExitReason>,
+    blind_since: &mut Option<std::time::Instant>,
+    what: &str,
+) -> bool {
+    match tick {
+        LifecycleTick::Continue => false,
+        LifecycleTick::Blind(why) => {
+            let now = std::time::Instant::now();
+            let quiet_for = |since: std::time::Instant| {
+                now.saturating_duration_since(since) >= std::time::Duration::from_secs(60)
+            };
+            if blind_since.is_none_or(quiet_for) {
+                warn!("lifecycle self-check is blind ({}): {}", what, why);
+                *blind_since = Some(now);
             }
+            false
+        }
+        LifecycleTick::Exit(reason) => {
+            *exit_reason = Some(reason);
+            true
         }
     }
-    // r8(F4)：陈旧 pid（进程已死 / pid 被系统复用给别的进程）——清除，允许启动
-    let _ = std::fs::remove_file(&pid_path);
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn pid_belongs_to_malong(pid: u32) -> bool {
-    if let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{}/cmdline", pid)) {
-        if cmdline.contains("malong-parse") {
-            return true;
-        }
-    }
-    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{}/comm", pid)) {
-        if comm.trim().contains("malong-parse") {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(not(target_os = "linux"))]
-fn pid_belongs_to_malong(_pid: u32) -> bool {
-    // 无 /proc（macOS 等）：保守认为在跑——宁可误判已运行，也不抢 socket 打死活 daemon
-    true
 }
 
 #[cfg(unix)]
@@ -251,12 +276,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(tracing_subscriber::fmt::layer().with_target(false))
         .init();
 
-    if check_existing_instance() {
-        info!("malong-parse already running, exiting");
-        return Ok(());
+    // ── 生命周期归属（lifecycle.rs）：先定「本进程归谁管、什么时候该退」，再干重活 ──
+    // 私有 socket（设了 MALONG_SOCKET）默认随用随退；默认 socket 是每用户共享的常驻服务，行为不变。
+    // MALONG_PARSE_IDLE_EXIT_SECS 对两者都生效，0 = 常驻（0.3.39 及以前的行为）。
+    let socket_overridden = cfg!(unix) && std::env::var_os("MALONG_SOCKET").is_some();
+    let idle_raw = std::env::var("MALONG_PARSE_IDLE_EXIT_SECS").ok();
+    let idle_exit_secs = match lifecycle::resolve_idle_exit_secs(socket_overridden, idle_raw.as_deref()) {
+        Ok(secs) => secs,
+        Err(bad) => {
+            warn!("invalid MALONG_PARSE_IDLE_EXIT_SECS={:?}; using the default", bad);
+            lifecycle::resolve_idle_exit_secs(socket_overridden, None).unwrap_or(0)
+        }
+    };
+    let lifecycle = Arc::new(lifecycle::Lifecycle::new(idle_exit_secs, std::time::Instant::now()));
+    // 启动者消失检测只在这种模式下武装（Linux：PDEATHSIG → SIGUSR1）。信号由独立 task 等，
+    // 到了只做一件事：owner_died()——退不退由主循环按在用连接数定。
+    #[cfg(target_os = "linux")]
+    if lifecycle.is_ephemeral() {
+        if let Some(watch) = lifecycle::arm_parent_death_signal() {
+            lifecycle.set_owner(watch.owner_pid);
+            // 武装之前启动器就已经退出：不会有信号，当场记下
+            if lifecycle::owner_already_lost(watch.owner_pid) {
+                lifecycle.owner_died();
+            }
+            let watched = lifecycle.clone();
+            tokio::spawn(async move {
+                let mut signal = watch.signal;
+                signal.recv().await;
+                watched.owner_died();
+            });
+        }
     }
+    info!("lifecycle: {}", lifecycle.describe());
 
     let mut state = server::ServerState::new();
+    state.lifecycle = Some(lifecycle.clone());
     let (shutdown_tx, _) = broadcast::channel::<()>(1);
     let shutdown_rx = shutdown_tx.subscribe();
 
@@ -280,6 +334,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(unix)]
     let socket_path = get_socket_path();
+    // 单实例（lifecycle::claim_socket）：先取锁、再试连，都空着才算拿到。0.3.39 及以前只看 pid 文件，
+    // 过了就无条件 unlink 再 bind——把正在服务的实例直接变成不可达孤儿（宿主侧实测默认路径上叠了
+    // 4 个 LISTEN）。现在有活着的 listener 就自己退出；残留文件只有试连连不上才清。
+    #[cfg(unix)]
+    let instance_lock = match lifecycle::claim_socket(&socket_path, lifecycle::CLAIM_WAIT).await {
+        lifecycle::Claim::Proceed { lock } => lock,
+        lifecycle::Claim::AlreadyRunning(why) => {
+            info!("malong-parse already running on {:?} ({}), exiting", socket_path, why);
+            return Ok(());
+        }
+        lifecycle::Claim::Blocked(err) => {
+            tracing::error!("socket path {:?} is occupied by a socket this process cannot connect to ({}); refusing to replace it", socket_path, err);
+            return Err(err.into());
+        }
+    };
     #[cfg(unix)]
     let _ = std::fs::remove_file(&socket_path);
 
@@ -323,7 +392,18 @@ let state = Arc::new(state);
 
     #[cfg(unix)]
     {
-        let listener = UnixListener::bind(&socket_path)?;
+        let listener = match UnixListener::bind(&socket_path) {
+            Ok(listener) => listener,
+            // 试连与 bind 之间有 listener 冒出来（或对方 backlog 打满导致试连失败）：不抢，报错退出。
+            // 0.3.39 及以前是先 unlink 再 bind，永远走不到 EADDRINUSE。
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                tracing::error!("socket path {:?} is already in use by another listener; refusing to replace it", socket_path);
+                return Err(e.into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        // 路径身份的基准只能取 bind 之后的 stat(path)：Linux 上它与监听 fd 的 sockfs inode 不是同一个
+        let own_id: Option<lifecycle::SocketIdentity> = lifecycle::path_identity(&socket_path);
         // r8(F3)：chmod 必须在 bind 之后——对不存在的路径 set_permissions 静默失败，会按 umask 建出 775
         {
             use std::os::unix::fs::PermissionsExt;
@@ -344,14 +424,23 @@ let state = Arc::new(state);
         let mut shutdown_rx = shutdown_rx;
         // r8(F2)：连接数上限——防 16MB×N 读缓冲 OOM
         let conn_sem = Arc::new(tokio::sync::Semaphore::new(16));
+        // 生命周期：周期自检（兜底）+ 状态变化叫醒（最后一个连接断开 / 启动者消失）
+        let mut ticker = tokio::time::interval(lifecycle::TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut exit_reason: Option<lifecycle::ExitReason> = None;
+        let mut blind_since: Option<std::time::Instant> = None;
         loop {
             tokio::select! {
                 accept_result = listener.accept() => {
                     match accept_result {
                         Ok((stream, _)) => {
+                            // 连接计数在 accept 当下就 +1，不等 task 起跑：空闲判定眼里的「有人在线」
+                            // 必须包含刚接进来、还没被处理的连接。守卫活到连接处理结束为止。
+                            let conn = lifecycle.connection();
                             let state = state_clone.clone();
                             let sem = conn_sem.clone();
                             tokio::spawn(async move {
+                                let _conn = conn;
                                 if let Ok(permit) = tokio::sync::Semaphore::try_acquire_owned(sem) {
                                     server::handle_connection(stream, state).await;
                                     drop(permit);
@@ -374,9 +463,28 @@ let state = Arc::new(state);
                     info!("shutdown signal received");
                     break;
                 }
+                _ = ticker.tick() => {}
+                _ = lifecycle.changed() => {}
+            }
+            if absorb_tick(socket_tick(&socket_path, own_id), &mut exit_reason, &mut blind_since, "socket path") {
+                break;
+            }
+            if let Some(reason) = lifecycle.decide(std::time::Instant::now()) {
+                exit_reason = Some(reason);
+                break;
             }
         }
-        let _ = std::fs::remove_file(&socket_path);
+        if let Some(reason) = exit_reason {
+            info!("lifecycle exit: {}", reason);
+        }
+        // 只删自己的：路径已被后继者顶替时，socket 文件是别人的，删了等于把活着的实例打成孤儿
+        if own_id.is_some() && lifecycle::path_identity(&socket_path) == own_id {
+            let _ = std::fs::remove_file(&socket_path);
+        } else {
+            info!("socket path {:?} no longer belongs to this instance; leaving it untouched", socket_path);
+        }
+        // 实例锁持有到这里：清理期间别的启动者仍被挡在锁外，随后会发现没有 listener 而正常接管
+        drop(instance_lock);
     }
 
     #[cfg(windows)]
@@ -391,13 +499,21 @@ let state = Arc::new(state);
         info!("listening on {} (TCP, no auth)", addr);
         let state_clone = state.clone();
         let mut shutdown_rx = shutdown_rx;
+        // 生命周期（Windows 只有空闲退出：没有 socket 路径可查，也没有 PDEATHSIG）：默认常驻，
+        // 显式 MALONG_PARSE_IDLE_EXIT_SECS>0 时才随用随退。连接守卫与 Unix 同款。
+        let mut ticker = tokio::time::interval(lifecycle::TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut exit_reason: Option<lifecycle::ExitReason> = None;
+        let mut blind_since: Option<std::time::Instant> = None;
         loop {
             tokio::select! {
                 accept_result = listener.accept() => {
                     match accept_result {
                         Ok((stream, _)) => {
+                            let conn = lifecycle.connection();
                             let state = state_clone.clone();
                             tokio::spawn(async move {
+                                let _conn = conn;
                                 server::handle_connection(stream, state).await;
                             });
                         }
@@ -408,11 +524,23 @@ let state = Arc::new(state);
                     info!("shutdown signal received");
                     break;
                 }
+                _ = ticker.tick() => {}
+                _ = lifecycle.changed() => {}
             }
+            if absorb_tick(socket_tick(), &mut exit_reason, &mut blind_since, "windows") {
+                break;
+            }
+            if let Some(reason) = lifecycle.decide(std::time::Instant::now()) {
+                exit_reason = Some(reason);
+                break;
+            }
+        }
+        if let Some(reason) = exit_reason {
+            info!("lifecycle exit: {}", reason);
         }
     }
 
-    remove_pid_file();
+    remove_pid_file_if_mine();
     info!("malong-parse stopped");
 
     Ok(())

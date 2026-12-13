@@ -155,6 +155,14 @@ const ctx = { codeSearchService, getWorkspaceDir: () => WS }
   assert(bad.error === 'invalid_input' && /array of strings/.test(bad.message || ''), 'P1 非数组被拒且文案一致（得 ' + JSON.stringify(bad) + '）')
 }
 
+// Tier3：不存在的工作区 → invalid_input（不是 workspace_not_indexed）；多词短语部分覆盖也扫注释语料
+{
+  const bad = await handle({ workspace_dir: '/nonexistent-tier3-ws', query: 'hot' }, ctx)
+  assert(bad && (bad.error === 'invalid_input' || bad.code === 'invalid_input'), 'Tier3 search 不存在工作区 → invalid_input（得 ' + JSON.stringify(bad && (bad.error || bad.code)) + '）')
+  const phrase = await handle({ workspace_dir: WS, query: 'hot zzznope' }, ctx)
+  assert(phrase && phrase.comment_search && phrase.comment_search.performed === true, 'Tier3 短语未全覆盖时注释扫描运行（得 performed=' + JSON.stringify(phrase && phrase.comment_search && phrase.comment_search.performed) + '）')
+}
+
 try { rmSync(WS, { recursive: true, force: true }) } catch {} // Windows：db 连接未关闭时删除被占用文件报 EBUSY——best-effort，路径固定开头会重建
 console.log(`== test-code-search: ${pass} passed, ${fail} failed ==`)
 process.exit(fail > 0 ? 1 : 0)

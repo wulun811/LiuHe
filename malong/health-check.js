@@ -272,7 +272,22 @@ export async function runHealthCheck({ stateDir, toolsDir, workspacesDir, regist
 
   // 7-C：服务器运行身份（版本/commit/pid/node）——与解析器身份并列，升级状态一眼可核
   if (buildInfo) {
-    add('Server Identity', 'PASS', 'malong v' + (buildInfo.version || '?') + (buildInfo.commit ? ' commit=' + buildInfo.commit : '') + ' pid=' + (buildInfo.pid || process.pid) + ' node=' + (buildInfo.node || process.version))
+    add('Server Identity', 'PASS', 'malong v' + (buildInfo.version || '?')
+      + (buildInfo.commit ? ' commit=' + buildInfo.commit : ' commit=unknown')
+      + (buildInfo.dirty != null ? ' dirty=' + buildInfo.dirty : '')
+      + (buildInfo.build_id ? ' build_id=' + buildInfo.build_id : '')
+      + (buildInfo.artifact_hash && buildInfo.artifact_hash !== 'unknown' ? ' artifact_hash=' + String(buildInfo.artifact_hash).slice(0, 16) : '')
+      + (buildInfo.build_info_source ? ' build_info=' + buildInfo.build_info_source : '')
+      + ' pid=' + (buildInfo.pid || process.pid) + ' node=' + (buildInfo.node || process.version))
+    // Q2：Bridge / server / parser 分开报，避免一个 build_id 掩盖解析器升级或 bridge 漂移。
+    if (buildInfo.components) {
+      const c = buildInfo.components
+      add('Build Components', 'PASS',
+        'server=' + (c.server?.artifact_hash ? String(c.server.artifact_hash).slice(0, 12) : 'unknown')
+        + ' bridge=' + (c.bridge?.sha256 ? String(c.bridge.sha256).slice(0, 12) : 'unknown')
+        + ' parser=' + (c.parser?.sha256 ? String(c.parser.sha256).slice(0, 12) : 'unknown')
+        + (c.parser?.version && c.parser.version !== 'unknown' ? ' parser_version=' + c.parser.version : ' parser_version=unknown'))
+    }
   }
 
   // 7-D：状态目录迁移状态（LH-002 闭环）——incomplete 必须可见且给出受控重试入口

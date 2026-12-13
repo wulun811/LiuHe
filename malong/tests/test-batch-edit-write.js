@@ -37,6 +37,8 @@ const ctx = { codeIndexService: { indexFile: async () => { indexed++; return { s
   assert(r.txn_id && r.txn_id.startsWith('txn_'), `① journal txn_id（得 ${r.txn_id}）`)
   assert(r.reindex && r.reindex.status === 'ok' && r.reindex.symbols === 3, `① reindex 上报（得 ${JSON.stringify(r.reindex)}）`)
   assert(indexed === 1, '① indexFile 被调用 1 次')
+  assert(r.cumulative_stats === undefined, `Tier3 不再回传 cumulative_stats（得 ${JSON.stringify(r.cumulative_stats)}）`)
+  assert(typeof r.diff === 'string' && r.diff.includes('--- a/src/a.js'), `Tier3 diff 头带工作区相对路径（得 ${String(r.diff).slice(0, 60)}）`)
   const jdirs = journalDirs()
   assert(jdirs.length === 1, `① 1 个 journal 目录（得 ${jdirs.length}）`)
   const state = JSON.parse(readFileSync(join(jdirs[0], 'state.json'), 'utf-8'))

@@ -27,8 +27,8 @@ const read = (f) => readFileSync(join(WS, f), 'utf-8')
 const material = (ref, file, content) => ({ read_ref: ref, locator: { file_path: file }, canonical_path: file, file_version: { hash: H(content) }, symbol_version: null })
 const patchW = (ref, o, n) => ({ read_ref: ref, edit_mode: 'patch', patch: { old_string: o, new_string: n } })
 
-function mkTask(id, materials, operations = []) {
-  const t = { task_id: id, revision: 1, route: 'change', lifecycle: 'active', node: 'read', materials, operations, workspace_dir: WS }
+function mkTask(id, materials, operations = [], extra = {}) {
+  const t = { task_id: id, revision: 1, route: 'change', lifecycle: 'active', node: 'read', materials, operations, workspace_dir: WS, ...extra }
   shared.putTask(WS, t, { type: 'task_created', task: t })
   return t
 }
@@ -104,6 +104,22 @@ mkTask('task_idx', [material('ra2', A, read(A)), material('rd2', D, 'STALE_BASE'
 r = await batch.handle({ workspace_dir: WS, task_id: 'task_idx', dry_run: false, request_id: 'rq_idx', writes: [patchW('ra2', 'BETA', 'beta'), patchW('rd2', 'p', 'P')] }, ctx)
 assert(r.error === 'VERSION_CONFLICT' && r.file === D, `item_index 用例失败于 D（得 ${r.error}/${r.file}）`)
 assert(r.item_index === 1, `item_index=输入下标 1（旧实现为组内 idx=0；得 ${r.item_index}）`)
+assert(r.conflict_type === 'FILE_CHANGED', `stale base → FILE_CHANGED（得 ${r.conflict_type}）`)
+assert(!/symbol reads do not establish a file base/.test(r.message || ''), `FILE_CHANGED 不得再声称符号读建不了文件基准（得 ${r.message}）`)
+assert(/wbase_|write_read_refs/.test(r.suggestion || ''), `FILE_CHANGED suggestion 指向可复用 wbase（得 ${r.suggestion}）`)
+
+// B02：同任务同文件已有 wbase → 冲突回执带候选；不自动采用
+{
+  const WB = 'src/wb.txt'
+  writeFileSync(join(WS, WB), 'wb-current\n')
+  mkTask('task_wb', [material('rwb', WB, 'stale-base\n')], [], {
+    write_bases: [{ read_ref: 'wbase_99', origin: 'write', canonical_path: WB, locator: { file_path: WB }, file_version: { hash: H('wb-current\n') } }],
+  })
+  const rw = await batch.handle({ workspace_dir: WS, task_id: 'task_wb', dry_run: false, writes: [patchW('rwb', 'stale-base', 'new-base')] }, ctx)
+  assert(rw.error === 'VERSION_CONFLICT' && rw.conflict_type === 'FILE_CHANGED', `B02 前置冲突（得 ${rw.error}/${rw.conflict_type}）`)
+  assert(rw.wbase_candidates?.[0]?.read_ref === 'wbase_99' && rw.wbase_candidates[0].file === WB, `B02 冲突回执带同文件 wbase 候选（得 ${JSON.stringify(rw.wbase_candidates)}）`)
+  assert(/Candidate only/.test(rw.wbase_note || ''), `B02 候选注明非保证（得 ${rw.wbase_note}）`)
+}
 
 // ── 5c. WP08R-2 G2：批错误 next_action 可执行化（args+全参）+ NO_BASE 文案 ──
 mkTask('task_nb', [])
@@ -309,6 +325,43 @@ assert(r.ok === true && r.observation && r.observation.effect === 'preview', '�
   assert(!/^Applied batch/.test(String(again.observation?.summary || '')), `无变化批：summary 不得声称 Applied（得 ${String(again.observation?.summary || '').slice(0, 60)}）`)
   assert(!Array.isArray(again.observation?.diff) || again.observation.diff.every(d => !d.diff?.lines_changed), '无变化批：不得报告有行变更的 diff')
   assert(again.observation?.receipt?.files?.[0]?.status !== 'written' || again.observation?.no_effect === true, '无变化批：receipt 不得把无变化文件标 written')
+}
+
+// ── DSH 体检 P0：批内静默丢写不得冒充成功 ──
+// 复现：同文件两条 patch（read_ref 基座），第一条合法已改文件，第二条 old_string 不存在、
+// new_string 恰在文件别处出现过 → 旧实现 already_applied 短路静默跳过第二条，
+// 回执 ok:true / all_or_nothing / committed，磁盘只落第一条。必须整体失败、文件不变。
+{
+  const Q = 'src/sq.txt'
+  const ORIGQ = 'alpha\nbeta\ngamma\n'
+  writeFileSync(join(WS, Q), ORIGQ)
+  mkTask('task_silentdrop', [material('rq', Q, ORIGQ)])
+  const r = await batch.handle({ workspace_dir: WS, task_id: 'task_silentdrop', dry_run: false, writes: [patchW('rq', 'alpha', 'ALPHA'), patchW('rq', 'delta-not-present', 'beta')] }, ctx)
+  assert(r.ok === false, 'P0 静默丢写：任一条失败 → ok:false（得 ' + JSON.stringify(r.ok) + '，summary=' + String(r.observation?.summary || r.message || '').slice(0, 80) + '）')
+  assert(read(Q) === ORIGQ, 'P0 静默丢写：all_or_nothing 失败时文件逐字不变（得 ' + JSON.stringify(read(Q)) + '）')
+  const r2 = await batch.handle({ workspace_dir: WS, task_id: 'task_silentdrop', dry_run: false, writes: [patchW('rq', 'alpha', 'ALPHA'), patchW('rq', 'delta-not-present', 'be')] }, ctx)
+  assert(r2.ok === false, 'P0 静默丢写（短 new_string 变体）：ok:false（得 ' + JSON.stringify(r2.ok) + '）')
+  assert(read(Q) === ORIGQ, 'P0 静默丢写（短串变体）：文件不变')
+  // 合法整批重试仍幂等，且 already_applied 逐项可见（可见 ≠ 静默）
+  const S = 'src/sq2.txt'
+  writeFileSync(join(WS, S), 'keep\nAAA\n')
+  mkTask('task_sqretry', [material('rsq', S, 'keep\nAAA\n')])
+  const f1 = await batch.handle({ workspace_dir: WS, task_id: 'task_sqretry', read_ref: 'rsq', dry_run: false, writes: [patchW('rsq', 'AAA', 'BBB')] }, ctx)
+  assert(f1.ok === true, 'P0 重试可见：首次应用成功')
+  const f2 = await batch.handle({ workspace_dir: WS, task_id: 'task_sqretry', read_ref: f1.observation.write_read_refs[S], dry_run: false, writes: [patchW('rsq', 'AAA', 'BBB')] }, ctx)
+  assert(f2.ok === true && f2.observation?.no_effect === true, 'P0 重试可见：整批重试幂等 no_effect')
+  assert(Array.isArray(f2.observation?.already_applied_items) && f2.observation.already_applied_items.includes(0), 'P0 重试可见：already_applied 逐项回显 item 0（得 ' + JSON.stringify(f2.observation?.already_applied_items) + '）')
+}
+
+// ── 复验 P3：摘要按条目计数——2 条写入同一文件不得报 "1 written"（P0 的伪装面）──
+{
+  const T = 'src/sq3.txt'
+  const ORIGT = 'one\ntwo\n'
+  writeFileSync(join(WS, T), ORIGT)
+  mkTask('task_summary', [material('rt', T, ORIGT)])
+  const rr = await batch.handle({ workspace_dir: WS, task_id: 'task_summary', dry_run: false, writes: [patchW('rt', 'one', 'ONE'), patchW('rt', 'two', 'TWO')] }, ctx)
+  assert(rr.ok === true && /^Batch applied: 2 edit\(s\) in 1 file\(s\)/.test(String(rr.observation?.summary || '')), '复验：摘要按条目计数（得 ' + String(rr.observation?.summary || '').slice(0, 70) + '）')
+  assert(read(T) === 'ONE\nTWO\n', '复验：两条都落盘')
 }
 
 console.log('\n=== test-s3-batch: ' + pass + ' passed, ' + fail + ' failed ===')

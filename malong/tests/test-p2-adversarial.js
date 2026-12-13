@@ -274,7 +274,7 @@ async function testA9() {
   }, mockContext)
 
   // BUG: ${} 内的 { 和 } 被当作普通括号 → 可能误报 mismatched
-  const syntaxErrors = result.checks?.syntax?.errors || []
+  const syntaxErrors = result.checks?.bracket_balance?.errors || []
   const falsePositives = syntaxErrors.filter(e => e.severity === 'error')
   assert(falsePositives.length === 0, `A9: 模板字符串 \${} 不产生语法误报 (errors=${falsePositives.length})`)
 }
@@ -295,7 +295,7 @@ async function testA9b() {
     '',
   ].join('\n')
   const result = await handle({ workspace_dir: FIXTURES, file: 'src/block-comment.js', new_content: content }, mockContext)
-  const syntaxErrors = (result.checks?.syntax?.errors || []).filter(e => e.severity === 'error')
+  const syntaxErrors = (result.checks?.bracket_balance?.errors || []).filter(e => e.severity === 'error')
   assert(syntaxErrors.length === 0, `A9b: 块注释内括号不误报 (errors=${syntaxErrors.length})`)
 
   // 跨行块注释（未闭合到下一行才结束）
@@ -306,7 +306,7 @@ async function testA9b() {
     '',
   ].join('\n')
   const result2 = await handle({ workspace_dir: FIXTURES, file: 'src/block-comment2.js', new_content: content2 }, mockContext)
-  const errs2 = (result2.checks?.syntax?.errors || []).filter(e => e.severity === 'error')
+  const errs2 = (result2.checks?.bracket_balance?.errors || []).filter(e => e.severity === 'error')
   assert(errs2.length === 0, `A9b: 跨行块注释不误报 (errors=${errs2.length})`)
 
   // 失败路径：块注释外的真实失衡仍要报
@@ -317,7 +317,7 @@ async function testA9b() {
     '',
   ].join('\n')
   const result3 = await handle({ workspace_dir: FIXTURES, file: 'src/block-comment3.js', new_content: content3 }, mockContext)
-  const errs3 = (result3.checks?.syntax?.errors || []).filter(e => e.severity === 'error')
+  const errs3 = (result3.checks?.bracket_balance?.errors || []).filter(e => e.severity === 'error')
   assert(errs3.length >= 1, `A9b: 真实括号失衡仍报错 (errors=${errs3.length})`)
 }
 
@@ -487,7 +487,7 @@ async function testA19() {
     new_content: 'def foo():\n    """Docstring with {braces} and [brackets]"""\n    x = (1 + 2)\n    return x\n',
   }, mockContext)
 
-  const syntaxErrors = (result.checks?.syntax?.errors || []).filter(e => e.severity === 'error')
+  const syntaxErrors = (result.checks?.bracket_balance?.errors || []).filter(e => e.severity === 'error')
   // 三引号字符串内的 {} [] 不应被当作括号
   // BUG: checkSyntaxBasic 不处理三引号字符串
   assert(syntaxErrors.length === 0, `A19: 三引号字符串内括号不误报 (errors=${syntaxErrors.length})`)

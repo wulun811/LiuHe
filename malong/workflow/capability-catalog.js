@@ -210,7 +210,9 @@ export function describeCapability(name, { root = ROOT } = {}) {
       shortcut: pos.entry ? 'See category "' + pos.entry + '" shortcuts; in classic interface the original name is directly callable.' : 'In classic interface the original name is directly callable.',
       full_outlet: 'Available via invoke_capability(name, args, task_id?) — state-gated (ADR-018); delegates once to the original implementation and preserves its result.',
     },
-    wiring_status: pos.status || 'unknown',
+    // 这是「classic 快捷位承接程度」；不是 invoke_capability 调用结果。旧名 wiring_status
+    // 在调用结果里容易被读成「这次委派有没有接上」，调用结果另给 invocation_wiring。
+    shortcut_wiring_status: pos.status || 'unknown',
     adapter: {
       context_services: contextServices(existsSync(join(root, 'tools', t.dir, t.handler)) ? readFileSync(join(root, 'tools', t.dir, t.handler), 'utf-8') : ''),
       note: 'Context services required from the host (descriptive, not pre-checked); empty = self-contained.',

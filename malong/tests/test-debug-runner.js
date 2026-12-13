@@ -107,5 +107,27 @@ const { analyzeError, handle } = await import(pathToFileURL(join(__dirname, '..'
   assert(evalFrame && evalFrame.lang === 'js', `⑥ [eval] 合成帧标 js（得 ${evalFrame ? evalFrame.lang : 'missing'}）`)
 }
 
+// ── ⑦ DSH 体检 P2：TAP YAML 裸帧（无 at 前缀）不得标 go、行/列不得错位；stdout-only 错误 first_error 非空 ──
+{
+  const tap = 'TAP version 13\n  stack: |-\n    divide (file:///ws/src/math.js:13:11)\n    getActual (node:assert:609:5)\n  error: \'divide by zero\'\n'
+  const r = analyzeError({ stdout: tap, stderr: '', exitCode: 1 })
+  const dv = (r.stack_traces || []).find(t => t.func === 'divide')
+  assert(dv && dv.lang === 'js' && dv.line === 13 && dv.col === 11, '⑦ 裸 JS 帧标 js 且 line/col 各归位（得 ' + JSON.stringify(dv) + '）')
+  const ga = (r.stack_traces || []).find(t => t.func === 'getActual')
+  assert(ga && ga.lang === 'js' && ga.line === 609 && ga.col === 5, '⑦ node:assert 裸帧标 js（得 ' + JSON.stringify(ga) + '）')
+  assert(typeof r.first_error === 'string' && r.first_error.includes('divide by zero'), '⑦ stdout-only 错误 first_error 非空（得 ' + JSON.stringify(r.first_error) + '）')
+  const go = analyzeError({ stdout: '', stderr: 'panic: x\n    main.main(/home/x/main.go:42)\n', exitCode: 2 })
+  const gf = (go.stack_traces || []).find(t => t.file === '/home/x/main.go')
+  assert(gf && gf.lang === 'go' && gf.line === 42, '⑦ 真 Go 位置帧仍标 go（得 ' + JSON.stringify(gf) + '）')
+}
+
+// ── ⑧ 复验 P3：first_error 是错误消息本身，不是源码上下文行 ──
+{
+  const r = analyzeError({ stdout: '', stderr: "  throw new Error('boom: ' + x);\n    at Object.<anonymous> (/tmp/boom.js:2:9)\nError: boom: 42\n", exitCode: 1 })
+  assert(r.first_error === 'Error: boom: 42', '⑧ first_error 取 Error: 消息行（得 ' + r.first_error + '）')
+  const rp = analyzeError({ stdout: '', stderr: 'Traceback (most recent call last):\n  File "x.py", line 1\nValueError: bad input\n', exitCode: 1 })
+  assert(rp.first_error === 'ValueError: bad input', '⑧ Python first_error 取异常行非 Traceback 头（得 ' + rp.first_error + '）')
+}
+
 console.log(`== test-debug-runner: ${pass} passed, ${fail} failed ==`)
 if (fail > 0) process.exit(1)

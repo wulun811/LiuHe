@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs'
 import { isConstantName } from '../misuse-helpers.js'
 import { attachStalenessWarning } from '../../staleness.js'
 import { validateFilePath } from '../../error-codes.js'
+import { initWorkspaceGuarded } from '../entry-shared.js'
 
 function detectMisuse(symbol) {
   if (!symbol) return null
@@ -38,7 +39,8 @@ export async function handle(args, context) {
     return { error: 'service_unavailable', message: 'codeIndex service not available', suggestion: 'Check MCP server configuration and ensure code-index.js is loaded' }
   }
 
-  await codeIndexService.initWorkspace(workspaceDir)
+  const initFail = await initWorkspaceGuarded(codeIndexService, workspaceDir)
+  if (initFail) return initFail
 
   const file = args?.file || ''
   if (!file) {

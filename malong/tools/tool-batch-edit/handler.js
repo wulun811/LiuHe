@@ -10,11 +10,12 @@ import { fileURLToPath } from 'node:url'
 import { writeFileSync, unlinkSync, statSync, appendFileSync, readFileSync, existsSync, renameSync } from 'node:fs'
 import { renameRetry } from '../../write-runtime.js'
 
-import { validateFilePath, ErrorCodes, makeError } from '../../error-codes.js'
+import { validateFilePath, ErrorCodes, makeError, protectedPathErrorExtra } from '../../error-codes.js'
 import { acquireLock } from '../../write-runtime.js'
 import { guardRealPath } from '../../path-guard.js'
 import { createJournal, updateJournalState, pruneJournals } from '../../write-journal.js'
 import { registerWriter } from '../../writer-registry.js'
+import { getTask } from '../entry-shared.js'
 import { sha256 } from '../../hash-utils.js'
 import { getPythonCmd } from '../../python-cmd.js'
 
@@ -79,35 +80,42 @@ async function syntaxCheck(filePath) {
   return null
 }
 
-function getCumulativeStats() {
-  const statsPath = readStateFile('edit-batch-stats.jsonl')
-  if (!existsSync(statsPath)) return { totalCalls: 0, totalEdits: 0, totalTokensSaved: 0 }
+
+// 0.7.2 复验 P2：经典 edit_batch 无 read-before-write 锚——任务下调用时按任务材料判断是否读过该文件，
+// 没读过显式标 no_base_version（old_string 精确匹配只是半个校验，并发改动仍可能被覆盖）。
+function taskReadPaths(workspaceDir, taskId) {
+  if (!workspaceDir || typeof taskId !== 'string' || !taskId) return null
   try {
-    const lines = readFileSync(statsPath, 'utf-8').trim().split('\n').filter(Boolean)
-    let totalCalls = 0, totalEdits = 0, totalTokensSaved = 0
-    for (const line of lines) {
-      try {
-        const r = JSON.parse(line)
-        totalCalls++
-        totalEdits += r.num_edits
-        totalTokensSaved += r.estimated_tokens_saved
-      } catch {}
+    const t = getTask(workspaceDir, taskId)
+    if (!t) return null
+    const norm = (p) => typeof p === 'string' ? p.replace(/\\/g, '/').replace(/^\.\//, '') : null
+    const set = new Set()
+    for (const m of [...(t.materials || []), ...(t.write_bases || [])]) {
+      const p = norm(m?.canonical_path || m?.locator?.file_path)
+      if (p) set.add(p)
     }
-    return { totalCalls, totalEdits, totalTokensSaved }
-  } catch { return { totalCalls: 0, totalEdits: 0, totalTokensSaved: 0 } }
+    return set
+  } catch { return null }
+}
+
+function baseVersionHash(baseVersion) {
+  const raw = typeof baseVersion === 'string' ? baseVersion : (baseVersion && typeof baseVersion === 'object' ? (baseVersion.file?.hash || baseVersion.file_hash || baseVersion.hash) : null)
+  if (typeof raw !== 'string') return null
+  const m = raw.match(/[a-f0-9]{64}/i)
+  return m ? m[0].toLowerCase() : null
 }
 
 // 委托写入：锁 → TOCTOU 检测 → journal → temp+rename 原子写 → 同步重抽
 // Y001 债务2：导出供单测直接注入（VERSION_CONFLICT / ATOMIC_WRITE_FAILED 分支）
-export async function delegateWrite({ absPath, filePath, workspaceDir, originalContent, finalContent, codeIndexService }) {
+export async function delegateWrite({ absPath, filePath, workspaceDir, originalContent, finalContent, codeIndexService, allowProtectedPath = false }) {
   // r9(P2)：batch-edit 主写路径 realpath 守卫（与 write_symbol/edit_transaction 对齐）——
   // workspace 内 symlink 指向外部时字符串校验全通过 → 写穿仓库 + 锁文件建到外部。
   // 注意：调用方传的 filePath 可能是绝对路径（python 协议侧归一化），守卫须用 workspace-relative 形态
   if (workspaceDir) {
     const rel = isAbsolute(filePath) ? relative(workspaceDir, filePath) : filePath
-    const guardW = guardRealPath(workspaceDir, rel)
+    const guardW = guardRealPath(workspaceDir, rel, { allowProtectedPath })
     if (guardW.blocked) {
-      return { error: { code: 'PATH_BLOCKED', message: guardW.detail } }
+      return { error: { code: 'PATH_BLOCKED', message: guardW.detail, ...protectedPathErrorExtra(guardW) } }
     }
   }
   const lock = await acquireLock(absPath)
@@ -217,17 +225,29 @@ export async function handle(args, context) {
     if (workspaceDir && !isInsideWorkspace(workspaceDir, candidate)) return makeError(ErrorCodes.PATH_BLOCKED, `file_path outside workspace_dir: ${candidate}`, { file: filePathAbs, reason: 'outside_workspace' })
     filePath = candidate
   } else {
-    // r21d: 参数残缺多因客户端序列化丢字段（含 ${...} 模板串 + 大量 \" 转义时 opencode 客户端可能整字段丢失，非服务端 bug）
-    // 报错时带自愈提示：不要原样重试，改用内置 edit 分小块或 python 脚本整文件替换
-    return { error: 'missing_parameter', message: 'file or file_path is required (参数残缺：客户端序列化可能丢字段)', suggestion: '不要原样重试——若参数含 ${...} 模板串或大量转义引号，opencode 客户端可能整字段丢失（r21d）；改用内置 edit 分小块提交，或用 python 脚本整文件替换' }
+    // 复验 P3：形状错误直接说形状——旧文案猜宿主序列化丢字段（{writes:[...]} 误传时 required 已对、正文却在猜原因）。
+    return { error: 'missing_parameter', message: 'file or file_path is required', suggestion: 'edit_batch shape is {file: "src/a.js", edits: [{old_string, new_string}]} (file_path also accepted). The {writes: [...]} shape belongs to code_batch, not edit_batch.' }
   }
   if (!editsRaw) return { error: 'missing_parameter', message: 'edits is required', suggestion: 'Provide a JSON array of edits: [{"old_string": "...", "new_string": "..."}]' }
 
   // filePath 是绝对路径（上面 isInsideWorkspace 已校验在 workspace 内）→ 传 workspaceDir 放行
-  const pathCheck = validateFilePath(filePath, workspaceDir)
+  const allowProtectedPath = args?.allow_protected_path === true
+  const pathCheck = validateFilePath(filePath, workspaceDir, { allowProtectedPath })
   if (pathCheck.blocked) {
-    return makeError(ErrorCodes.PATH_BLOCKED, pathCheck.detail, { file: filePath, reason: pathCheck.reason })
+    return makeError(ErrorCodes.PATH_BLOCKED, pathCheck.detail, { file: filePath, ...protectedPathErrorExtra(pathCheck) })
   }
+  // P2：可选 base_version 强校验（从 code_read 的 version.file.hash 传入）——与盘上现行内容不一致直接拒写
+  const wantedBase = baseVersionHash(args?.base_version)
+  if (wantedBase) {
+    let curHash = null
+    try { curHash = sha256(readFileSync(filePath)) } catch {}
+    if (!curHash || String(curHash).toLowerCase() !== wantedBase) {
+      return { error: 'VERSION_CONFLICT', code: 'VERSION_CONFLICT', conflict_type: 'FILE_CHANGED', file: filePath, expected_base_hash: wantedBase, actual_hash: curHash, message: 'edit_batch base_version mismatch: file changed since the read it was taken from; refusing to write. Re-read (code_read) and regenerate edits.', suggestion: 'code_read the file first, then retry edit_batch with base_version from that read (or use code_patch with read_ref).' }
+    }
+  }
+  const readSet = taskReadPaths(workspaceDir, typeof args?.task_id === 'string' ? args.task_id : null)
+  const relForRead = workspaceDir ? relative(workspaceDir, filePath).replace(/\\/g, '/') : null
+  const noBaseVersion = !!(readSet && relForRead && !readSet.has(relForRead))
 
   // 审查修复（L7）：edits 非数组对象 → JSON.stringify 后 Python enumerate(dict) 出字符串键 → AttributeError INTERNAL
   // 改为结构化 invalid_input（对齐 file/workspace_dir 同款守卫）
@@ -242,6 +262,7 @@ export async function handle(args, context) {
     writeFileSync(tmpFile, typeof editsRaw === 'string' ? editsRaw : JSON.stringify(editsRaw), 'utf-8')
 
     const cmdArgs = [pythonScript, filePath, '--edits-file', tmpFile]
+    if (workspaceDir) cmdArgs.push('--workspace-dir', workspaceDir)
     if (dryRun) cmdArgs.push('--dry-run')
     if (args?.partial) cmdArgs.push('--partial')
     if (!dryRun) cmdArgs.push('--no-write')
@@ -278,6 +299,7 @@ export async function handle(args, context) {
         originalContent: result.original_content,
         finalContent: result.final_content,
         codeIndexService: context?.codeIndexService || null,
+        allowProtectedPath,
       })
       if (dw.error) {
         return { ...result, success: false, error: dw.error, error_type: dw.error.code }
@@ -304,8 +326,7 @@ export async function handle(args, context) {
       } catch {}
     }
 
-    const stats = getCumulativeStats()
-    result.cumulative_stats = stats
+    // Tier3：不再回传全局累计统计（与本次调用无关、易被误读为本次结果）
 
     // 合俭：默认不返回全文（original/final_content 可达 10 万字符），verbose 才带
     if (!verbose) {
@@ -319,6 +340,10 @@ export async function handle(args, context) {
       result.next_step = 'workflow: test_bridge(action="run") → debug_runner on failure; if edits went through edit_transaction, also diff_facts(since="last_txn"). TypeScript project? Also tsc_check(workspace_dir=...)'
     }
 
+    if (noBaseVersion && result.success) {
+      result.no_base_version = true
+      result.warning = (result.warning ? result.warning + '; ' : '') + 'no_base_version: this file was not read in the current task (no code_read material), so this write is anchored only by exact old_string matching — concurrent changes since your last look may be overwritten. code_read it first (or use code_patch with read_ref) for version-anchored writes.'
+    }
     return result
 
   } catch (e) {

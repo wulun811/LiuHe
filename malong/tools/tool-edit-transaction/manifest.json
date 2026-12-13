@@ -32,7 +32,8 @@
       "seq": { "type": "integer", "description": "Chunk seq." },
       "total": { "type": "integer", "description": "Chunk count." },
       "lines": { "type": "array", "items": { "type": "string" }, "description": "Chunk lines." },
-      "expect_sha": { "type": "string", "description": "assemble sha256." }
+      "expect_sha": { "type": "string", "description": "assemble sha256." },
+      "allow_protected_path": { "type": "boolean", "description": "Confirm protected-path write (first attempt blocks)." }
     },
     "required": ["workspace_dir", "action"]
   },

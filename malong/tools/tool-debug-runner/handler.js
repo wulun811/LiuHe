@@ -40,17 +40,24 @@ function parseStackTraces(output) {
   const lines = output.split('\n')
   const jsRe = /^\s+at\s+(.+?)\s*\((.+?):(\d+):(\d+)\)$/
   const pyRe = /^\s*File\s+"(.+?)",\s+line\s+(\d+)(?:,\s+in\s+(.+))?$/
+  // DSH 体检 P2：node --test 的 TAP YAML 诊断里栈帧没有 "at " 前缀（divide (file:…:13:11)），
+  // jsRe 不匹配 → 被 goRe 吞成 lang:'go' 且把列号当行号。裸帧同形按位置形态判语言：
+  // 位置是 node:/file: 或 .js/.ts 系扩展名 → js（行/列各归各位）；goRe 收紧为位置以 .go 结尾。
+  const jsBareRe = /^\s+(.+?)\s*\((.+?):(\d+):(\d+)\)\s*$/
   const goRe = /^\s+(.+?)\((.+?):(\d+)\)/
   const rsRe = /^\s+at\s+(.+?):(\d+):(\d+)/
+  const isJsLoc = (f) => f.startsWith('node:') || f.startsWith('file:') || /\.(?:[cm]?jsx?|tsx?)$/.test(f)
 
   for (const line of lines) {
     let m
     if ((m = line.match(jsRe))) {
-      traces.push({ lang: 'js', func: m[1], file: m[2], line: parseInt(m[3]), col: parseInt(m[4]) })
+      traces.push({ lang: 'js', func: m[1].trim(), file: m[2], line: parseInt(m[3]), col: parseInt(m[4]) })
     } else if ((m = line.match(pyRe))) {
       traces.push({ lang: 'py', file: m[1], line: parseInt(m[2]), func: m[3] || '' })
-    } else if ((m = line.match(goRe))) {
-      traces.push({ lang: 'go', func: m[1], file: m[2], line: parseInt(m[3]) })
+    } else if ((m = line.match(jsBareRe)) && isJsLoc(m[2])) {
+      traces.push({ lang: 'js', func: m[1].trim(), file: m[2], line: parseInt(m[3]), col: parseInt(m[4]) })
+    } else if ((m = line.match(goRe)) && /\.go$/.test(m[2])) {
+      traces.push({ lang: 'go', func: m[1].trim(), file: m[2], line: parseInt(m[3]) })
     } else if ((m = line.match(rsRe))) {
       // dogfood-050 r3：无括号帧（at file:line:col）此前一律标 rs——Node 内建帧
       // （node:internal/main/run_main_module:36:49）被误标 rs。按文件形态归 JS/TS；其余保持 rs
@@ -110,7 +117,18 @@ export function analyzeError(output) {
   const errorType = output?.timeout ? 'TimeoutError' : extractErrorType(stderr, stdout, exitCode)
   const traces = parseStackTraces(stderr + '\n' + stdout)
   const errorLines = stderr.split('\n').filter(l => l.trim()).slice(-20)
-  const firstErrorLine = errorLines.find(l => /error|Error|FAIL|panic|Exception|Traceback/i.test(l)) || errorLines[0] || ''
+  // DSH 体检 P2：node --test 等输出全在 stdout 时旧实现 first_error 为空——stderr 找不到再看 stdout
+  const stdoutLines = stdout.split('\n').filter(l => l.trim())
+  // 复验 P3：first_error 必须是错误消息本身——旧实现首个含 Error 的行常是源码行
+  // （throw new Error(...) 的上下文行）或 Traceback 头。优先 *Error:/Exception: 消息行，
+  // 再退到泛错误行，最后才落到首行。
+  const firstErrorLine = errorLines.find(l => /^\s*[A-Za-z_$][\w$]*(?:Error|Exception):\s+\S/.test(l))
+    || stdoutLines.find(l => /^\s*[A-Za-z_$][\w$]*(?:Error|Exception):\s+\S/.test(l))
+    || errorLines.find(l => /^\s*(?:Error|Exception|Traceback)\b/.test(l))
+    || stdoutLines.find(l => /^\s*(?:Error|Exception|Traceback)\b/.test(l))
+    || errorLines.find(l => /error|Error|FAIL|panic|Exception|Traceback/i.test(l))
+    || stdoutLines.find(l => /error|Error|FAIL|panic|Exception|Traceback/i.test(l))
+    || errorLines[0] || stdoutLines[0] || ''
   return {
     error_type: errorType,
     exit_code: exitCode,

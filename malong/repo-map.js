@@ -7,6 +7,7 @@ import { createDb } from './db-adapter.js'
 import { join, relative, resolve, sep, basename, isAbsolute } from 'node:path'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { langOf } from './symbol-anchors.js'
+import { DEFAULT_IGNORE_DIRS, parseMalongignore, isIgnored } from './file-collector.js'
 
 export const name = 'malong-repo-map'
 export const version = '0.2.1'
@@ -46,6 +47,10 @@ async function openDb(workspaceDir) {
 export function checkRepoMapStaleness(db, rootDir) {
   let diskNewest = 0
   let diskFiles = 0
+  // trial2：与索引口径对齐——.malongignore 排除的目录（如 dsh/bundle 生成副本）与内置默认
+  // 忽略目录永不进索引，若计入磁盘侧最大值，stale 恒真且 reindex 清不掉（P1 同类误报）。
+  let ignoreRules = []
+  try { ignoreRules = parseMalongignore(join(rootDir, '.malongignore')) } catch {}
   const walk = (d, depth) => {
     if (depth > 8 || diskFiles > 5000) return
     let entries
@@ -53,9 +58,15 @@ export function checkRepoMapStaleness(db, rootDir) {
     for (const e of entries) {
       if (e.name.startsWith('.') || e.name === 'node_modules') continue
       const full = join(d, e.name)
-      if (e.isDirectory()) walk(full, depth + 1)
+      const rel = relative(rootDir, full).split(sep).join('/')
+      if (e.isDirectory()) {
+        if (DEFAULT_IGNORE_DIRS.has(e.name)) continue
+        if (ignoreRules.length && isIgnored(rel, ignoreRules, true)) continue
+        walk(full, depth + 1)
+      }
       else if (e.isFile()) {
         if (!langOf(e.name)) continue // P1：非代码文件不进索引，也不参与陈旧比对
+        if (ignoreRules.length && isIgnored(rel, ignoreRules, false)) continue
         diskFiles++
         try { const st = statSync(full); if (st.mtimeMs > diskNewest) diskNewest = st.mtimeMs } catch {}
       }
@@ -66,7 +77,7 @@ export function checkRepoMapStaleness(db, rootDir) {
   let indexedNewest = 0
   try { indexedNewest = db.prepare('SELECT MAX(mtime) AS m FROM files').get().m || 0 } catch { return null }
   if (diskNewest > indexedNewest) {
-    return { index_stale: true, note: 'Index is older than some source files — results may be stale. Run reindex(workspace_dir=...) for an up-to-date map (if a reindex was just started, this clears when it completes).', disk_newest: Math.round(diskNewest), indexed_newest: Math.round(indexedNewest) }
+    return { index_stale: true, note: 'Index is older than some source files — results may be stale. Run invoke_capability(name="reindex", args={workspace_dir:"<workspace>"}) for an up-to-date map (if a reindex was just started, this clears when it completes).', disk_newest: Math.round(diskNewest), indexed_newest: Math.round(indexedNewest) }
   }
   return null
 }

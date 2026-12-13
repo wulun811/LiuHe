@@ -190,6 +190,29 @@ console.log(`  backend: ${adapter.getBackendName()}`)
   db.close()
 }
 
+// ── ⑤ 2026-12-01 自查：opts.timeout 必须生效；preserveJournalMode 不得翻库的模式 ──
+if (adapter.getBackendName() === 'better-sqlite3') {
+  {
+    const p = join(TMP, 'opts.db')
+    const w = await adapter.createDb(p)
+    w.pragma('journal_mode=DELETE')
+    w.exec('CREATE TABLE t (x INTEGER)')
+    w.close()
+    const keep = await adapter.createDb(p, { preserveJournalMode: true, timeout: 800 })
+    const keptMode = String(keep.pragma('journal_mode', { simple: true }) || '').toLowerCase()
+    const busy = Number(keep.pragma('busy_timeout', { simple: true }))
+    keep.close()
+    assert(keptMode === 'delete', 'preserveJournalMode：打开不把回滚日志库翻成 WAL（得 ' + keptMode + '）')
+    assert(busy === 800, 'opts.timeout 生效为 busy_timeout（得 ' + busy + '）')
+    const flip = await adapter.createDb(p)
+    const flipped = String(flip.pragma('journal_mode', { simple: true }) || '').toLowerCase()
+    flip.close()
+    assert(flipped === 'wal', '默认仍把库切到 WAL（既有行为不变，得 ' + flipped + '）')
+  }
+} else {
+  console.log('  - skip: timeout/preserveJournalMode 是原生后端语义（sql.js 无 busy_timeout）')
+}
+
 try { rmSync(TMP, { recursive: true, force: true }) } catch {}
 console.log(`== test-db-adapter: ${pass} passed, ${fail} failed ==`)
 if (fail > 0) process.exit(1)

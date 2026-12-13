@@ -46,7 +46,7 @@ function mkTask(id, extra = {}) {
   const s = await control.handle({ workspace_dir: WS, task_id: 't_done', action: 'status' }, ctx)
   assert('next_action' in s && s.next_action === null, '① control status 显式 next_action:null（得 ' + JSON.stringify(s.next_action) + '）')
   const rd = await readMod.handle({ workspace_dir: WS, task_id: 't_done', locator: { file_path: F } }, ctx)
-  assert(rd.ok === true && rd.observation.result_stale === false, '① read result_stale=false（得 ' + JSON.stringify(rd.observation?.result_stale) + '）')
+  assert(rd.ok === true && rd.observation.task_evidence_stale === false, '① read task_evidence_stale=false（得 ' + JSON.stringify(rd.observation?.task_evidence_stale) + '）')
   assert('next_action' in rd && rd.next_action === null, '① read next_action=null（得 ' + JSON.stringify(rd.next_action) + '）')
 }
 
@@ -57,7 +57,7 @@ function mkTask(id, extra = {}) {
   assert(r.next_action?.tool === 'code_check' && r.next_action.args?.run === true && r.next_action.args?.task_id === 't_goal', '② resume stale → 结构化 code_check（得 ' + JSON.stringify(r.next_action || null) + '）')
   assert(r.progress !== 'done', '② stale 不报 done（得 ' + r.progress + '）')
   const rd = await readMod.handle({ workspace_dir: WS, task_id: 't_goal', locator: { file_path: F } }, ctx)
-  assert(rd.observation.result_stale === true && rd.observation.stale_reason === 'goal_change', '② read 显式 stale+原因（得 ' + JSON.stringify({ s: rd.observation?.result_stale, r: rd.observation?.stale_reason }) + '）')
+  assert(rd.observation.task_evidence_stale === true && rd.observation.stale_reason === 'goal_change', '② read 显式 stale+原因（得 ' + JSON.stringify({ s: rd.observation?.task_evidence_stale, r: rd.observation?.stale_reason }) + '）')
   assert(rd.next_action?.tool === 'code_check', '② read next_action 结构化（得 ' + JSON.stringify(rd.next_action || null) + '）')
 }
 
@@ -68,7 +68,7 @@ function mkTask(id, extra = {}) {
   const r = await control.handle({ workspace_dir: WS, task_id: 't_file', action: 'resume' }, ctx)
   assert(r.next_action?.tool === 'code_check' && r.next_action.args?.run === true, '③ resume 文件漂移 → code_check（得 ' + JSON.stringify(r.next_action || null) + '）')
   const rd = await readMod.handle({ workspace_dir: WS, task_id: 't_file', locator: { file_path: F } }, ctx)
-  assert(rd.observation.result_stale === true && rd.observation.stale_reason === 'file_change', '③ read 文件漂移 stale（得 ' + JSON.stringify({ s: rd.observation?.result_stale, r: rd.observation?.stale_reason }) + '）')
+  assert(rd.observation.task_evidence_stale === true && rd.observation.stale_reason === 'file_change', '③ read 文件漂移 stale（得 ' + JSON.stringify({ s: rd.observation?.task_evidence_stale, r: rd.observation?.stale_reason }) + '）')
 }
 
 // ③b P3（2026-10-12 狗粮）：file_change 且过期证据全为 audit 类 → 指 code_audit（跑 test 不刷新 audit）

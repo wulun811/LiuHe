@@ -5,12 +5,12 @@
 import { existsSync } from 'node:fs'
 import {
   makeError, envelope, getTask, updateTaskCas, findOperation, payloadHash, newOperationId,
-  newEvidenceId, ensureTaskVersion, assertTaskWritable, taskHeader, buildTaskNextAction, completionProjection, unknownTaskError,
+  newEvidenceId, ensureTaskVersion, assertTaskWritable, isTerminalLifecycle, taskHeader, buildTaskNextAction, completionProjection, unknownTaskError,
 } from '../entry-shared.js'
 import { handle as verifyPipelineHandle, previewStagePlan } from '../tool-verify-pipeline/handler.js'
 import { join } from 'node:path'
 import { startJob, listJobs } from '../../workflow/jobs.js'
-import { currentDependencies } from '../../workflow/evidence.js'
+import { currentDependencies, isWriteOperation, writeScopeUnknown, writeFilesOf, repairInvokeWriteScopes } from '../../workflow/evidence.js'
 
 const KINDS = ['test', 'typecheck', 'lint']
 
@@ -20,6 +20,7 @@ const runningSyncOps = new Map()
 export const _runningSyncOps = runningSyncOps
 
 export async function handle(args, context) {
+  const _t0 = Date.now()
   const workspaceDir = args?.workspace_dir
   if (typeof workspaceDir !== 'string' || !workspaceDir) {
     return makeError('missing_parameter', 'workspace_dir is required', 'Pass the absolute project root path.')
@@ -36,7 +37,7 @@ export async function handle(args, context) {
     return unknownTaskError(workspaceDir, task_id)
   }
   if (task.workspace_dir !== workspaceDir) {
-    return makeError('task_workspace_mismatch', `task ${task_id} belongs to a different workspace_dir`)
+    return makeError('task_workspace_mismatch', `task ${task_id} belongs to workspace_dir ${task.workspace_dir}, not ${workspaceDir}`, 'Retry with top-level workspace_dir="' + task.workspace_dir + '" — that is the workspace this task_id belongs to (searched: "' + workspaceDir + '").')
   }
   const ver = ensureTaskVersion(task)
   if (!ver.ok) {
@@ -147,9 +148,12 @@ export async function handle(args, context) {
     }
   }
 
-  // LH-001：终态守卫——cancelled 任务拒绝新副作用操作（上面的 succeeded/job dedup 复读已放行）
-  const guard = assertTaskWritable(task)
-  if (guard) return guard
+  // LH-001：终态守卫——终态任务拒绝新的副作用操作（上面的 succeeded/job dedup 复读已放行）。
+  // 预览是只读的，但既有合同只允许 completed 任务预演；cancelled 可 reopen，仍按原守卫拒绝。
+  if (run || task.lifecycle !== 'completed') {
+    const guard = assertTaskWritable(task)
+    if (guard) return guard
+  }
 
   // ── 预览：不执行、不记证据 ──
   if (!run) {
@@ -183,9 +187,15 @@ export async function handle(args, context) {
         })),
       },
       allowed_actions: ['code_check', 'code_patch', 'code_read', 'code_status'],
-      extra: buildPreviewExtra({
-        workspaceDir, task_id, kinds, args, asyncRun, wouldRun, notRunnable,
-      }),
+      extra: {
+        ...buildPreviewExtra({
+          workspaceDir, task_id, kinds, args, asyncRun, wouldRun, notRunnable,
+        }),
+        // 终态完成的预演只用于复盘：「照 next_action 再跑一次」会被 task_terminal 拒绝。
+        ...(task.lifecycle === 'completed'
+          ? { next_action: null, next_step: 'Task is completed. This was a read-only preview; run=true would be rejected with task_terminal. Start a new code_task or code_control(action="reopen") only if you intentionally need to redo work.' }
+          : {}),
+      },
     })
   }
 
@@ -219,11 +229,12 @@ export async function handle(args, context) {
         markCheckIndeterminate(workspaceDir, task_id, op, 'cancelled')
         return { ok: false, cancelled: true }
       }
-      // live 审查 I5：任务已被 cancel（无 request_id 的 async check 不会被 doCancel 拦）→ 不得事后写 validated
+      // live 审查 I5 / B04 F5：任务已进入任何终态（cancel 或 completed）→ 不得事后写 validated。
+      // complete 先落终态时，后台 job 的结果只能作废，不能污染已关闭任务。
       const curTask = getTask(workspaceDir, task_id)
-      if (curTask && curTask.lifecycle === 'cancelled') {
-        markCheckIndeterminate(workspaceDir, task_id, op, 'task cancelled during check')
-        return { ok: false, cancelled: true, reason: 'task_cancelled' }
+      if (curTask && isTerminalLifecycle(curTask.lifecycle)) {
+        markCheckIndeterminate(workspaceDir, task_id, op, 'task closed during check')
+        return { ok: false, cancelled: true, reason: 'task_closed' }
       }
       let res = commitCheck(workspaceDir, task_id, op, kinds, evidence)
       for (let i = 0; i < 3 && !res.ok && res.code === 'REVISION_CONFLICT'; i++) res = commitCheck(workspaceDir, task_id, op, kinds, evidence)
@@ -294,7 +305,13 @@ export async function handle(args, context) {
     op = prepared
   }
 
-  const deps = currentDependencies(workspaceDir, task)
+  const _tRun = Date.now()
+  // 0.7.2 复验 P1：历史 invoke 写操作先回溯文件表（result_excerpt 抽取），本次 CAS 一并落盘修复；
+  // 抽不到的仍是 write_scope_unknown，hasPatch 与摘要文案都单独分支，不再谎报「no patch applied」。
+  const scopeRepair = repairInvokeWriteScopes(task)
+  const taskForScope = scopeRepair.task
+  const scopeUnknownOps = (taskForScope.operations || []).filter(o => o.state === 'succeeded' && isWriteOperation(o) && writeFilesOf({ operations: [o] }).length === 0)
+  const deps = currentDependencies(workspaceDir, taskForScope)
   let evidence
   if (op) runningSyncOps.set(op.operation_id, (runningSyncOps.get(op.operation_id) || 0) + 1)
   try {
@@ -308,8 +325,11 @@ export async function handle(args, context) {
     }
   }
 
+  const _tChecks = Date.now()
   const allPassed = evidence.length > 0 && evidence.every(e => e.result === 'passed')
-  const hasPatch = (task.operations || []).some(o => (o.kind === 'patch' || o.kind === 'batch') && o.state === 'succeeded')
+  // 写操作类型单一来源（patch/batch/maintain/worktree/invoke(workspace_write)…）；
+  // 旧实现只认 patch/batch，maintain 等写入永远无法 validated。
+  const hasPatch = (taskForScope.operations || []).some(o => isWriteOperation(o) && o.state === 'succeeded') && !writeScopeUnknown(taskForScope)
   const result_kind = allPassed && hasPatch ? 'validated' : (hasPatch ? 'partial' : (task.result_kind || 'analysis_only'))
 
   const finOp = {
@@ -318,6 +338,14 @@ export async function handle(args, context) {
     ...(verifierReused ? { verifier_reused: true } : {}),
   }
   const applyCheck = (t) => {
+    // P1 历史修复落盘：把 excerpt 回溯出的 files 写回 CAS 内的操作（仍为空才写，防覆盖并发新记录）
+    if (scopeRepair.repaired.length) {
+      const byId = new Map(taskForScope.operations.map(o => [o.operation_id, o]))
+      t.operations = (t.operations || []).map(o => {
+        const fixed = byId.get(o.operation_id)
+        return fixed && fixed.files?.length && !o.files?.length ? { ...o, files: fixed.files } : o
+      })
+    }
     const arr = [...(t.operations || [])]
     const i = arr.findIndex(o => o.operation_id === finOp.operation_id)
     if (i >= 0) arr[i] = finOp; else arr.push(finOp)
@@ -355,12 +383,23 @@ export async function handle(args, context) {
 
   const failed = evidence.filter(e => e.result !== 'passed').map(e => `${e.kind}:${e.result}`)
   const summary = allPassed
-    ? `All ${evidence.length} check(s) passed${hasPatch ? '; result_kind=validated' : '; no patch applied → result_kind=' + result_kind}.`
+    ? hasPatch
+      ? `All ${evidence.length} check(s) passed; result_kind=validated.`
+      : scopeUnknownOps.length
+        ? `All ${evidence.length} check(s) passed; write_scope_unknown: ${scopeUnknownOps.length} succeeded write operation(s) (via invoke_capability) recorded no file list and none could be recovered from their result excerpts, so this validation cannot be proven to cover them → result_kind=${result_kind}. Remedy: re-apply the affected files through a known-scope write (code_patch/code_batch) then re-run code_check, or close incomplete with a reason.`
+        : `All ${evidence.length} check(s) passed; no patch applied → result_kind=${result_kind}.`
     : `Checks: ${failed.join(', ') || 'none passed'}; result_kind=${result_kind}.`
 
   return envelope({
     task: taskHeader(cas.task),
-    observation: { summary, effect: 'run', result_kind, evidence, ...(verifierReused ? { verifier_reused: true, verifier_note: 'Reusing verifier=exit declared earlier for the same check kind(s); pass verifier explicitly to override.' } : {}) },
+    observation: {
+      summary, effect: 'run', result_kind, evidence,
+      ...(scopeUnknownOps.length ? { write_scope_unknown: true, unknown_write_ops: scopeUnknownOps.map(o => ({ operation_id: o.operation_id, tool: o.tool || o.kind })) } : {}),
+      ...(scopeRepair.repaired.length ? { write_scope_repaired: scopeRepair.repaired } : {}),
+      // A03：先测量再优化；commit 阶段含 CAS 合并，不混进 checks 时长。
+      timings: { total_ms: Date.now() - _t0, checks_ms: _tChecks - _tRun, commit_ms: Date.now() - _tChecks },
+      ...(verifierReused ? { verifier_reused: true, verifier_note: 'Reusing verifier=exit declared earlier for the same check kind(s); pass verifier explicitly to override.' } : {}),
+    },
     allowed_actions: ['code_check', 'code_read', 'code_patch', 'code_status'],
     extra: {
       request_id: args?.request_id,
@@ -571,7 +610,9 @@ async function executeChecks(kinds, args, context, signal, op, deps = [], indexS
         ...(r?.error ? { error: r.error } : {}),
       },
       limitations: result === 'skipped'
-        ? [`no ${kind} script/target — nothing was verified (not a pass)`]
+        ? [stage?.ran === true && stage?.exitCode === 0
+          ? `${kind} command ran and exited 0 but reported no recognized test protocol — nothing was verified (not a pass); re-run with verifier:"exit" to declare the exit code as the verdict`
+          : `no ${kind} script/target — nothing was verified (not a pass)`]
         : result === 'unavailable'
           ? ['execution unavailable in this workspace']
           : result === 'failed' && stage?.timed_out
@@ -600,14 +641,24 @@ async function executeChecks(kinds, args, context, signal, op, deps = [], indexS
 function commitCheck(workspaceDir, task_id, op, kinds, evidence) {
   const task = getTask(workspaceDir, task_id)
   if (!task) return { ok: false, code: 'task_not_found' }
+  if (isTerminalLifecycle(task.lifecycle)) return { ok: false, code: 'TASK_TERMINAL' }
   const allPassed = evidence.length > 0 && evidence.every(e => e.result === 'passed')
-  const hasPatch = (task.operations || []).some(o => (o.kind === 'patch' || o.kind === 'batch') && o.state === 'succeeded')
+  const scopeRepair = repairInvokeWriteScopes(task)
+  const taskForScope = scopeRepair.task
+  const hasPatch = (taskForScope.operations || []).some(o => isWriteOperation(o) && o.state === 'succeeded') && !writeScopeUnknown(taskForScope)
   const result_kind = allPassed && hasPatch ? 'validated' : (hasPatch ? 'partial' : (task.result_kind || 'analysis_only'))
   const finOp = {
     ...(op || { operation_id: newOperationId(), request_id: null, kind: 'check', created: new Date().toISOString() }),
     state: 'succeeded', updated: new Date().toISOString(), checks: kinds, result_kind,
   }
   const cas = updateTaskCas(workspaceDir, task_id, task.revision, (t) => {
+    if (scopeRepair.repaired.length) {
+      const byId = new Map(taskForScope.operations.map(o => [o.operation_id, o]))
+      t.operations = (t.operations || []).map(o => {
+        const fixed = byId.get(o.operation_id)
+        return fixed && fixed.files?.length && !o.files?.length ? { ...o, files: fixed.files } : o
+      })
+    }
     const arr = [...(t.operations || [])]
     const i = arr.findIndex(o => o.operation_id === finOp.operation_id)
     if (i >= 0) arr[i] = finOp; else arr.push(finOp)
@@ -619,7 +670,7 @@ function commitCheck(workspaceDir, task_id, op, kinds, evidence) {
     if (result_kind === 'validated') t.validated_goal_revision = t.goal_revision || 1
     return { type: 'evidence', data: { evidences: evidence, operation: finOp, node: 'check', result_kind } }
   })
-  return { ok: cas.ok, code: cas.code, revision: cas.task?.revision, result_kind, allPassed, hasPatch }
+  return { ok: cas.ok, code: cas.code, revision: cas.task?.revision, result_kind, allPassed, hasPatch, write_scope_unknown: writeScopeUnknown(taskForScope) }
 }
 
 // 取消/无法确认：检查操作标 indeterminate（不假称 validated）

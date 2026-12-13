@@ -3,7 +3,7 @@
 // auto-removed; accepted false positives keep a reason). No file is modified by this tool.
 import { existsSync } from 'node:fs'
 import {
-  makeError, envelope, getTask, updateTaskCas, newEvidenceId, ensureTaskVersion, unknownTaskError,
+  makeError, envelope, getTask, updateTaskCas, newEvidenceId, ensureTaskVersion, unknownTaskError, isTerminalLifecycle,
 } from '../entry-shared.js'
 import { resourceVersions, writeFilesOf, workspaceScopeSignature } from '../../workflow/evidence.js'
 import { pickOptions } from '../../entry-options.js'
@@ -38,9 +38,12 @@ export async function handle(args, context) {
   }
   const task = getTask(workspaceDir, task_id)
   if (!task) return unknownTaskError(workspaceDir, task_id)
-  if (task.workspace_dir !== workspaceDir) return makeError('task_workspace_mismatch', `task ${task_id} belongs to a different workspace_dir`)
+  if (task.workspace_dir !== workspaceDir) return makeError('task_workspace_mismatch', `task ${task_id} belongs to workspace_dir ${task.workspace_dir}, not ${workspaceDir}`, 'Retry with top-level workspace_dir="' + task.workspace_dir + '" — that is the workspace this task_id belongs to (searched: "' + workspaceDir + '").')
   const ver = ensureTaskVersion(task)
   if (!ver.ok) return makeError('task_version_unsupported', `task ${task_id} ${ver.message}`, 'Upgrade the server or start a new task with code_task.')
+  // 0.7.2 复验 P3：终态任务只读——run 照常分析但不落证据、不推 revision（与 code_read 的
+  // task_terminal_not_recorded 同口径；旧实现 CAS 照常追加，等于往已关闭任务里续写历史）
+  const terminal = isTerminalLifecycle(task.lifecycle)
   if (args?.expected_state_revision != null && args.expected_state_revision !== task.revision) {
     return makeError('revision_conflict', `expected_state_revision=${args.expected_state_revision}, current=${task.revision}`, 'Re-read code_control status and retry with the current revision.')
   }
@@ -121,7 +124,7 @@ export async function handle(args, context) {
         ran, findings: findings.length, accepted: findings.length - active.length,
         scope: scopeSig
           ? { kind: 'workspace', scope: wsScope || null, files: scopeSig.files, ...(scopeSig.truncated ? { truncated: true } : {}) }
-          : { kind: 'files', files: files.length },
+          : { kind: 'files', files: files.length, file_list: files.slice(0, 50) },
         ...(task.index_scope?.truncated ? { scope_truncated: true } : {}), ...(error ? { error: String(error).slice(0, 200) } : {}), ...(warnings?.length ? { warnings } : {}), ...(errored?.length ? { errored_files: errored.slice(0, 10) } : {}),
       },
       limitations: [
@@ -136,7 +139,7 @@ export async function handle(args, context) {
     })
   }
 
-  const cas = updateTaskCas(workspaceDir, task_id, task.revision, (t) => {
+  const cas = terminal ? { ok: true, task } : updateTaskCas(workspaceDir, task_id, task.revision, (t) => {
     t.evidence = [...(t.evidence || []), ...evidences]
     t.node = 'review'
     return { type: 'evidence', data: { evidences, node: 'review' } }
@@ -146,10 +149,20 @@ export async function handle(args, context) {
   const activeCount = allFindings.filter(f => !f.accepted).length
   const acceptedCount = allFindings.length - activeCount
   const bySeverity = allFindings.reduce((a, f) => { if (!f.accepted) a[f.severity] = (a[f.severity] || 0) + 1; return a }, {})
+  // 0.7.4 复验 P3-4：范围扩大必须在 summary/scope 里说清，不能只埋在 evidence[].actual.scope 里。
+  // args.scope 只管 workspace 型检查；文件型检查实际审的是 files（args.files 或任务材料+写入文件）。
+  const auditedFiles = [...new Set([...files, ...writeFilesOf(task)])]
+  const explicitFiles = Array.isArray(args?.files) && args.files.length > 0
+  const auditedList = auditedFiles.slice(0, 8).join(', ') + (auditedFiles.length > 8 ? ` (+${auditedFiles.length - 8} more)` : '')
+  const scopeSummary = scope
+    ? ` Requested scope "${scope}" applies to workspace checks only; file checks audited ${auditedFiles.length} file(s) (${explicitFiles ? 'args.files' : 'task materials + written files'}): ${auditedList}.`
+    : ` Audited ${auditedFiles.length} file(s) (${explicitFiles ? 'args.files' : 'task materials + written files'}): ${auditedList}.`
   return envelope({
     task: { task_id, revision: cas.task.revision, route: task.route, node: 'review', lifecycle: task.lifecycle },
     observation: {
-      summary: `Audit ${checks.join(', ')}: ${activeCount} active finding(s), ${acceptedCount} accepted (ledger). Zero findings is NOT proof of safety.`,
+      summary: `Audit ${checks.join(', ')}: ${activeCount} active finding(s), ${acceptedCount} accepted (ledger).${scopeSummary} Zero findings is NOT proof of safety.`,
+      scope: { requested: scope, audited_files: auditedFiles.slice(0, 50), audited_count: auditedFiles.length, ...(explicitFiles ? { files_from: 'args.files' } : {}) },
+      ...(terminal ? { warning: 'task_terminal_not_recorded', note: `Task is ${task.lifecycle} (terminal): findings below were computed read-only — nothing was recorded (no evidence appended, revision unchanged). Start a new code_task to record audit evidence.` } : {}),
       checks, findings: allFindings.slice(0, 200), counts: { active: activeCount, accepted: acceptedCount, by_severity: bySeverity },
       ...(Object.keys(metrics).length ? { metrics } : {}),
       safe_to_remove: false,
@@ -160,9 +173,10 @@ export async function handle(args, context) {
       result_kind: task.result_kind || null, accepted_count: acceptedCount,
       // 13-C（专家 c2a83e4 P3-b）：findings 先交还判断——不机械推荐重复 audit
       awaiting_decision: activeCount > 0,
-      next_action: activeCount > 0
+      next_action: terminal ? null : activeCount > 0
         ? { tool: 'code_control', args: { workspace_dir: workspaceDir, task_id, action: 'status' }, note: 'Findings are for you to judge (zero findings is NOT proof of safety): expand details, fix via code_patch, or finish.' }
         : { tool: 'code_status', args: { workspace_dir: workspaceDir, task_id }, awaiting_decision: true, note: 'No active findings — not proof of safety; decide whether to run more checks or finish.' },
+      ...(terminal ? { next_step: 'Task is terminal: this audit was not recorded. Start a new code_task to record audit evidence.' } : {}),
       // WP03：awaiting_decision 列出可选动作——fix 需编辑载荷（占位符 + template 标注），不假装可直接调用
       ...(activeCount > 0 ? {
         optional_actions: [

@@ -8,8 +8,8 @@ import { replaceFilePreservingMetadataSync } from './windows-file-replace.js'
 
 // r8(B1)：realpath 越界守卫——{ blocked:false } 或 { blocked:true, detail, reason }
 // 目标路径不存在时回退校验 dirname（新建文件场景）；workspace 根为 symlink 时两侧都 resolve，不误拒
-export function guardRealPath(projectRoot, fileRel) {
-  const pathCheck = validateFilePath(fileRel)
+export function guardRealPath(projectRoot, fileRel, opts = {}) {
+  const pathCheck = validateFilePath(fileRel, undefined, opts)
   if (pathCheck.blocked) return pathCheck
   let realRoot = null
   try {
@@ -36,12 +36,23 @@ export function guardRealPath(projectRoot, fileRel) {
   if (real !== realRoot && !real.startsWith(realRoot + sep)) {
     return { blocked: true, detail: `symlink escape: ${fileRel} resolves outside workspace`, reason: 'symlink_escape' }
   }
-  return { blocked: false }
+  // 受保护段对真目标重验（与读侧 guardReadPath 对齐）：链接名无害、真身在 node_modules 时不能绕过确认门；
+  // 调用方带 allowProtectedPath 时同一确认放行真目标；.git/.malong 段确认也不开
+  const realRel = real.slice(realRoot.length).replace(/^[\/]/, '')
+  // 新建文件在工作区根下时 probe 回溯到根、realRel 为空——文件名已在入口验过，空相对路径不算非法
+  const realCheck = realRel ? validateFilePath(realRel, undefined, opts) : { ok: true }
+  if (realCheck.blocked) {
+    return { blocked: true, detail: `${realCheck.detail} (via symlink ${fileRel})`, reason: realCheck.reason, segment: realCheck.segment, confirmable: realCheck.confirmable, ...(realCheck.template ? { template: true } : {}), ...(realCheck.for_read ? { for_read: true } : {}) }
+  }
+  return { blocked: false, ...(realCheck.protected_confirmed ? { protected_segment: realCheck.protected_segment, protected_confirmed: true } : {}) }
 }
 
 // r8(B3)：读侧守卫——越界拒 + 禁名单对 realpath 真目标重验（链接名绕过防护）
-export function guardReadPath(projectRoot, fileRel) {
-  const pathCheck = validateFilePath(fileRel)
+// opts 仅与写侧签名对称保留透传位；读入口不传 allowProtectedPath —— 读保护段（尤其秘密文件）仍硬拦；
+// 0.7.3 复验 P1：读侧强制 forRead（env 模板 .env.example 等可读，秘密段仍拦且走读口径文案）
+export function guardReadPath(projectRoot, fileRel, opts = {}) {
+  const readOpts = { ...opts, forRead: true }
+  const pathCheck = validateFilePath(fileRel, undefined, readOpts)
   if (pathCheck.blocked) return pathCheck
   let realRoot = null
   try {
@@ -62,9 +73,9 @@ export function guardReadPath(projectRoot, fileRel) {
   if (real !== realRoot && !real.startsWith(realRoot + sep)) {
     return { blocked: true, detail: `symlink escape: ${fileRel} resolves outside workspace`, reason: 'symlink_escape' }
   }
-  const realCheck = validateFilePath(real.slice(realRoot.length).replace(/^[\\/]/, ''))
+  const realCheck = validateFilePath(real.slice(realRoot.length).replace(/^[\\/]/, ''), undefined, readOpts)
   if (realCheck.blocked) {
-    return { blocked: true, detail: `${realCheck.detail} (via symlink ${fileRel})`, reason: realCheck.reason }
+    return { blocked: true, detail: `${realCheck.detail} (via symlink ${fileRel})`, reason: realCheck.reason, segment: realCheck.segment, confirmable: realCheck.confirmable, ...(realCheck.template ? { template: true } : {}), ...(realCheck.for_read ? { for_read: true } : {}) }
   }
   return { blocked: false }
 }

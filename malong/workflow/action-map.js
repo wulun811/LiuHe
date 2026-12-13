@@ -48,6 +48,7 @@ function splitKeyValue(s) {
 }
 
 const BARE_NUM = /^-?\d+(?:\.\d+)?$/
+const PLACEHOLDER_RE = /^(?:\.{3}|…|<[^>]*>)$/
 function parseTypedValue(raw) {
   if (raw === 'true') return { ok: true, value: true }
   if (raw === 'false') return { ok: true, value: false }
@@ -55,13 +56,22 @@ function parseTypedValue(raw) {
   if (BARE_NUM.test(raw)) return { ok: true, value: Number(raw) }
   if (/^["'`]/.test(raw)) {
     const q = raw[0]
-    if (raw.length >= 2 && raw[raw.length - 1] === q) return { ok: true, value: raw.slice(1, -1).replace(/\\(.)/g, '$1') }
+    if (raw.length >= 2 && raw[raw.length - 1] === q) {
+      const v = raw.slice(1, -1).replace(/\\(.)/g, '$1')
+      // DSH 体检 P2：引号占位符 "..." / '…' / "<file>" 是「待填」不是真值——旧实现当真字符串
+      // 收进 args 并标 args_complete:true，模型照做把字面量传出去。占位符一律不可解析。
+      if (/^(?:\.{3}|…|<[^>]*>)$/.test(v.trim())) return { ok: false }
+      return { ok: true, value: v }
+    }
     return { ok: false }
   }
   if (/^[[{]/.test(raw)) {
     try { return { ok: true, value: JSON.parse(raw) } } catch { return { ok: false } }
   }
   if (!raw) return { ok: false }
+  // 复验 P3：裸占位符 (workspace_dir=...) 与引号占位符同罪——旧实现落进裸值分支当真字符串收进 args，
+  // tsc_check(workspace_dir=...) 被标 args_complete:true 还把字面量 ... 传出去。
+  if (PLACEHOLDER_RE.test(raw.trim())) return { ok: false }
   return { ok: true, value: raw }
 }
 
@@ -114,9 +124,22 @@ export function buildInvokeAction(tool, inner) {
   const props = schema && schema.properties && typeof schema.properties === 'object' ? schema.properties : null
   const required = Array.isArray(schema && schema.required) ? [...schema.required].sort() : []
   const parsed = parseTypedArgs(inner)
+  // DSH 体检 P2：经典散文习惯 read_symbol(file=…, name=…)——这两个名字不在 read_symbol 的
+  // schema 里（参数面是 locator.file_path/name），整条被当 unknown_args 丢掉、args:{} 照做
+  // 必 missing_parameter。生成动作时映射进 locator（与 code_read 面一致）。
+  if (tool === 'read_symbol' && props && props.locator && (typeof parsed.args.file === 'string' || typeof parsed.args.name === 'string')) {
+    const loc = (parsed.args.locator && typeof parsed.args.locator === 'object') ? { ...parsed.args.locator } : {}
+    if (typeof parsed.args.file === 'string') loc.file_path = parsed.args.file
+    if (typeof parsed.args.name === 'string') loc.name = parsed.args.name
+    parsed.args.locator = loc
+    delete parsed.args.file
+    delete parsed.args.name
+  }
   const unresolved = [...parsed.unresolved]
   const args = {}
   for (const [k, v] of Object.entries(parsed.args)) {
+    // 复验 P3：JSON 形态解析出的占位符字符串值同样不可当真值
+    if (typeof v === 'string' && PLACEHOLDER_RE.test(v.trim())) { unresolved.push(k + '=' + JSON.stringify(v)); continue }
     if (!props) { args[k] = v; continue }
     if (!props[k]) continue // 不认识的关键字不进 args（记 unknown_args）
     const c = coerceToSchema(v, props[k])
@@ -126,10 +149,14 @@ export function buildInvokeAction(tool, inner) {
   const unknown_args = props ? Object.keys(parsed.args).filter((k) => !props[k]) : []
   const provided = new Set([...Object.keys(args), 'workspace_dir', 'task_id'])
   const missing_args = required.filter((r) => !provided.has(r))
+  // 复验 P3：出口/桥会注入的 workspace_dir/task_id 不算缺参，但必须显式披露——
+  // 旧回执 args 里没有它们却报 args_complete:true，读起来像参数已齐（test_bridge 案）。
+  const injected_args = required.filter((r) => (r === 'workspace_dir' || r === 'task_id') && !Object.prototype.hasOwnProperty.call(args, r))
   return {
     name: tool, args,
     ...(unknown_args.length ? { unknown_args } : {}),
     ...(unresolved.length ? { unresolved_tokens: unresolved } : {}),
+    ...(injected_args.length ? { injected_args } : {}),
     required_args: required,
     missing_args,
     args_complete: unresolved.length === 0 && unknown_args.length === 0 && missing_args.length === 0,
@@ -138,7 +165,15 @@ export function buildInvokeAction(tool, inner) {
 
 export function renderInvokeAction(a) {
   let s = "invoke_capability(name='" + a.name + "', args=" + JSON.stringify(a.args) + ')'
-  if (!a.args_complete) s += ' // incomplete: fill ' + (a.missing_args.length ? a.missing_args.join(', ') : 'omitted args') + ' before running'
+  // 0.7.2 复验 P3：missing_args 为空也可能 incomplete（占位符未解析/未知参数）——旧文案只说
+  // 「fill omitted args」不说填什么。逐项点名：缺参补值、占位符换真值、未知参数删除。
+  if (!a.args_complete) {
+    const fill = []
+    if (a.missing_args?.length) fill.push('missing ' + a.missing_args.join(', '))
+    if (a.unresolved_tokens?.length) fill.push('replace placeholder value(s): ' + a.unresolved_tokens.join(', '))
+    if (a.unknown_args?.length) fill.push('drop unknown arg(s): ' + a.unknown_args.join(', '))
+    s += ' // incomplete: ' + (fill.length ? fill.join('; ') : 'fill omitted args') + ' before running'
+  }
   return s
 }
 
@@ -204,6 +239,7 @@ export function extractInvokeActions(text, limit = 8) {
       acts.push({
         action: 'invoke_capability', name: a.name, args: a.args,
         required_args: a.required_args, missing_args: a.missing_args, args_complete: a.args_complete,
+        ...(a.injected_args ? { injected_args: a.injected_args } : {}),
         ...(a.unknown_args ? { unknown_args: a.unknown_args } : {}),
         form: renderInvokeAction(a),
       })

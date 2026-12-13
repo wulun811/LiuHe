@@ -10,7 +10,7 @@ import { handle as impactAnalysis } from '../tool-impact-analysis/handler.js'
 import { handle as codeSearchHandle } from '../tool-code-search/handler.js'
 import { handle as findTestsHandle } from '../tool-find-tests/handler.js'
 import { handle as sandboxValidateHandle } from '../tool-edit-sandbox/handler.js'
-import { traceId, ensureIndexed } from '../entry-shared.js'
+import { traceId, ensureIndexed, indexFailurePayload } from '../entry-shared.js'
 import { listCapabilities, describeCapability, intentHints } from '../../workflow/capability-catalog.js'
 import { pickOptions as pickEntryOptions } from '../../entry-options.js'
 import { sanitizeAdvisory, sanitizeGraphActions } from '../../workflow/action-map.js'
@@ -20,7 +20,7 @@ import { resolve, sep, relative, isAbsolute } from 'node:path'
 const MODES = ['outline', 'symbols', 'references', 'callers', 'callees', 'impact', 'map', 'body', 'search', 'tests', 'validate', 'capabilities', 'capability']
 
 function fail(error, message, suggestion) {
-  return { ok: false, error, message, ...(suggestion ? { suggestion } : {}), trace_id: traceId() }
+  return { ok: false, error, code: error, message, ...(suggestion ? { suggestion } : {}), trace_id: traceId() }
 }
 
 // Phase2 F2（接线核对 L02）：建议字段隐藏工具改写——实现抽至 ../../workflow/action-map.js（R05：invoke 出口亦复用）。
@@ -59,7 +59,7 @@ export async function handle(args, context) {
   // 每个 mode 的取参+委派；返回 { r } 或 { fail }（参数校验失败不触发索引）。
   const runMode = async () => {
     if (mode === 'outline') {
-      if (typeof args?.file !== 'string' || !args.file) return { fail: fail('missing_parameter', 'outline requires file') }
+      if (typeof args?.file !== 'string' || !args.file) return { fail: fail('missing_parameter', 'outline requires file', 'Pass file="src/a.js".') }
       return { r: await readOutline({ workspace_dir: workspaceDir, file: args.file, depth: args.depth, ...opts }, context) }
     }
     if (mode === 'symbols') {
@@ -94,7 +94,7 @@ export async function handle(args, context) {
       return { r: { [mode]: arr, ...coverage } }
     }
     if (mode === 'impact') {
-      if (typeof args?.file !== 'string' || !args.file) return { fail: fail('missing_parameter', 'impact requires file') }
+      if (typeof args?.file !== 'string' || !args.file) return { fail: fail('missing_parameter', 'impact requires file', 'Pass file="src/a.js", optionally with symbol="fn" for symbol-scoped impact — e.g. code_query(mode="impact", file="src/a.js", symbol="add").') }
       return { r: await impactAnalysis({ workspace_dir: workspaceDir, file: args.file, symbol: args.symbol, depth: args.depth, max_results: args.limit, ...opts }, context) }
     }
     if (mode === 'search') {
@@ -105,7 +105,7 @@ export async function handle(args, context) {
     }
     if (mode === 'tests') {
       // G2-A：真委派 find_tests（测试文件候选）——不再用 code_check(test) 跑全量冒充（§8.4）。
-      if (typeof args?.file !== 'string' || !args.file) return { fail: fail('missing_parameter', 'tests requires file') }
+      if (typeof args?.file !== 'string' || !args.file) return { fail: fail('missing_parameter', 'tests requires file', 'Pass file="src/a.js" (optionally symbol="fn" to find tests for that symbol).') }
       return { r: await findTestsHandle({ workspace_dir: workspaceDir, file: args.file, symbol: args.symbol }, context) }
     }
     if (mode === 'validate') {
@@ -115,6 +115,8 @@ export async function handle(args, context) {
       return { r: await sandboxValidateHandle({ workspace_dir: workspaceDir, file: args.file, new_content: args.new_content }, context) }
     }
     if (mode === 'map') {
+      // Tier3：不存在的工作区不得渲染成空图（路径打错≠空项目）
+      if (!existsSync(workspaceDir)) return { fail: fail('invalid_input', `workspace_dir not found: ${workspaceDir}`, 'Pass an existing absolute project root path.') }
       // F3（专家 §1.2）：复用 repoMapService.generateCompact；不限于零候选；暴露截断/陈旧。
       // F5（0.5.14 Windows 复核）：分页与目录下钻贯穿公开入口——page/dir 顶层参数 + 预算/条数控制，
       // 返回页码/页数/下一页/折叠目录/预算单位 + 可原样执行的 navigation 动作。
@@ -186,10 +188,12 @@ export async function handle(args, context) {
       return { r: d }
     }
     // body（F4 / N01 前提）：免 task 正文读——直接委派 read_symbol 原语（不经 code_read 的 task 链路）。
-    const hasFile = typeof args?.file === 'string' && args.file
-    const hasSym = typeof args?.symbol === 'string' && args.symbol
-    if (!hasFile && !hasSym) return { fail: fail('missing_parameter', 'body requires file (optionally with symbol) or symbol') }
-    const locator = hasSym ? { file_path: args.file, name: args.symbol } : { file_path: args.file }
+    // Tier3：schema 宣传 locator/locators，旧实现只认顶层 file/symbol，locator:{file_path} 被忽略后误报 body requires file
+    const loc0 = (args?.locator && typeof args.locator === 'object') ? args.locator : (Array.isArray(args?.locators) && args.locators[0] && typeof args.locators[0] === 'object' ? args.locators[0] : null)
+    const bodyFile = (typeof args?.file === 'string' && args.file) || (typeof loc0?.file_path === 'string' && loc0.file_path) || null
+    const bodySymbol = (typeof args?.symbol === 'string' && args.symbol) || (typeof loc0?.name === 'string' && loc0.name) || null
+    if (!bodyFile && !bodySymbol) return { fail: fail('missing_parameter', 'body requires file (optionally with symbol) or symbol', 'Pass file="src/a.js" (optionally symbol="fn"), or locator={file_path:"src/a.js", name:"fn"}.') }
+    const locator = bodySymbol ? { file_path: bodyFile, name: bodySymbol } : { file_path: bodyFile }
     return { r: await readSymbolHandle({ workspace_dir: workspaceDir, locator, mode: args.rich ? 'rich' : 'core', ...(typeof args.budget_hint === 'number' ? { budget_hint: args.budget_hint } : {}), ...opts }, context) }
   }
 
@@ -199,11 +203,19 @@ export async function handle(args, context) {
   // Phase2-b3（用户反馈①）：入口自带索引保障——空索引首次 code_query 不报死胡同，而是自动增量索引后重试
   // （与 code_task 的“未索引自动索引”一致；graph 面不含 reindex，故不能只提示 reindex）。
   if (r && r.error === 'workspace_not_indexed' && context?.codeIndexService) {
+    let indexError = null
     try {
       await ensureIndexed(context.codeIndexService, workspaceDir)
       const again = await runMode()
       if (again && !again.fail) r = again.r
-    } catch {}
+    } catch (e) { indexError = e }
+    // 2026-12-01 自查：自动索引失败（索引库打不开 / 解析器缺失）旧实现被静默吞掉，调用方只看到「工作区未索引」，
+    // 真因（stage=/路径/扩展码）一个字都看不到——必须原样透出。
+    if (indexError) {
+      try { context.codeIndexService.noteIndexError?.(indexError, workspaceDir) } catch {}
+      const payload = indexFailurePayload(indexError, workspaceDir)
+      return fail(payload.error, payload.message, sanitizeAdvisory(payload.suggestion))
+    }
   }
 
   if (r && r.error) {
@@ -217,7 +229,7 @@ export async function handle(args, context) {
     : mode === 'search'
     // F2-L0：旧文案与新文案自相矛盾（matching_note 说「按符号名匹配」、本行说「不是按符号名匹配」），
     // 且没说怎么读 coverage——现统一为确定性 token/意图搜索 + 覆盖率读法。
-    ? { read_only: true, static_not_runtime: true, note: 'Deterministic token/intent search over the index (NOT semantic/embedding). Each hit carries matched (which query tokens it hit) and coverage (hit tokens / searchable tokens); hits with coverage<0.5 are returned in partial_matches, not results. Partial hits are not answers.' }
+    ? { read_only: true, static_not_runtime: true, note: 'Deterministic token/intent search over the index (NOT semantic/embedding). Each hit carries matched (which query tokens it hit) and coverage (hit tokens / searchable tokens); hits with coverage<0.5 are returned in partial_matches, not results — EXCEPT exact_symbol hits, which stay in results (an exact symbol name is an answer even when other query words missed). Partial hits are not answers.' }
     : mode === 'tests'
     ? { read_only: true, static_not_runtime: true, note: 'Test-file candidates from naming conventions + reference scan; candidates are not proof of coverage.' }
     : mode === 'validate'

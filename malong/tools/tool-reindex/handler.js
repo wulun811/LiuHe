@@ -4,6 +4,7 @@ import { DEFAULT_IGNORE_DIRS, collectFilesWithDirStats, parseMalongignore } from
 import { join } from 'node:path'
 import { existsSync } from 'node:fs'
 import { ErrorCodes, makeError } from '../../error-codes.js'
+import { doctorCommand } from '../../index-db-diagnostics.js'
 
 const DEFAULT_THRESHOLD = 2000
 const CONFIRM_TTL_MS = 10 * 60 * 1000
@@ -66,8 +67,11 @@ async function runIndexing(codeIndexService, filePaths, workspaceDir, totalFiles
       }
     } catch (e) {
       codeIndexService.indexing = false
+      try { codeIndexService.noteIndexError?.(e, workspaceDir) } catch {}
       log('error', `[reindex] blocking failed: ${e.message}`)
-      return makeError(ErrorCodes.SERVICE_UNAVAILABLE, `Indexing failed: ${e.message}`)
+      return makeError(ErrorCodes.SERVICE_UNAVAILABLE, `Indexing failed: ${e.message}`, {
+        suggestion: 'The error names the failing stage + DB path + SQLite extended code. Diagnose: ' + doctorCommand(workspaceDir) + '. Fallback: MALONG_INDEX_SQLITE_PROFILE=compat, then MALONG_INDEX_BACKEND=sqljs (WASM backend, plain fs I/O).',
+      })
     }
   }
 
@@ -79,6 +83,7 @@ async function runIndexing(codeIndexService, filePaths, workspaceDir, totalFiles
     } catch (e) {
       log('error', `[reindex] failed: ${e.message}`)
       codeIndexService.indexing = false
+      try { codeIndexService.noteIndexError?.(e, workspaceDir) } catch {}
     }
   })
 
@@ -118,6 +123,20 @@ export async function handle(args, context) {
         next_action: 'Call reindex() again to check progress',
       }
     }
+    const lastError = codeIndexService.lastIndexError
+    if (lastError) {
+      // 2026-11-30 下游工单：blocking=false 只回 started，旧实现失败后这里仍报上一次成功/not_started，
+      // 调用方看到的就是「started 但永不完成」。失败必须如实透出。
+      return {
+        status: 'failed',
+        done: true,
+        workspace_dir: lastError.workspace_dir,
+        error: lastError.message,
+        error_code: lastError.code,
+        failed_at: lastError.at,
+        next_action: 'The error names the failing stage + DB path + SQLite extended code. Diagnose: ' + doctorCommand(lastError.workspace_dir) + '. If native better-sqlite3 is the problem, retry with MALONG_INDEX_SQLITE_PROFILE=compat or MALONG_INDEX_BACKEND=sqljs.',
+      }
+    }
     const last = codeIndexService.lastIndexed
     if (last) {
       return {
@@ -143,7 +162,17 @@ export async function handle(args, context) {
     return makeError(ErrorCodes.SERVICE_UNAVAILABLE, 'codeIndex service not available', { suggestion: 'Check MCP server configuration' })
   }
 
-  await codeIndexService.initWorkspace(workspaceDir)
+  // 2026-11-30 下游工单：initWorkspace 抛错时旧实现直接冒泡出 handler → invoke_capability 包成
+  // delegate_failed / "reindex threw: ..."，调用方拿不到阶段/路径/扩展码。这里必须自己接住。
+  try {
+    await codeIndexService.initWorkspace(workspaceDir)
+  } catch (e) {
+    try { codeIndexService.noteIndexError?.(e, workspaceDir) } catch {}
+    log('error', `[reindex] init failed: ${e.message}`)
+    return makeError(ErrorCodes.SERVICE_UNAVAILABLE, `Indexing failed: ${e.message}`, {
+      suggestion: 'The error names the failing stage + DB path + SQLite extended code. Diagnose: ' + doctorCommand(workspaceDir) + '. Fallback: MALONG_INDEX_SQLITE_PROFILE=compat, then MALONG_INDEX_BACKEND=sqljs.',
+    })
+  }
 
   if (codeIndexService.indexing && codeIndexService.indexProgress) {
     const p = codeIndexService.indexProgress
@@ -265,7 +294,10 @@ export async function handle(args, context) {
       } catch (e) {
         log('error', `[reindex] incremental check failed: ${e.message}`)
         codeIndexService.indexing = false
-        return makeError(ErrorCodes.SERVICE_UNAVAILABLE, `Indexing failed: ${e.message}`)
+        try { codeIndexService.noteIndexError?.(e, workspaceDir) } catch {}
+        return makeError(ErrorCodes.SERVICE_UNAVAILABLE, `Indexing failed: ${e.message}`, {
+          suggestion: 'Diagnose with: ' + doctorCommand(workspaceDir) + '; fallback: MALONG_INDEX_SQLITE_PROFILE=compat, then MALONG_INDEX_BACKEND=sqljs.',
+        })
       }
     }
     const estimateSec = estimateIndexSeconds(totalFiles)

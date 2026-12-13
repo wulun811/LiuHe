@@ -106,6 +106,9 @@ assert(!/invoke_capability\(name='invoke_capability/.test(sanitizeAdvisory('Stal
 const mf = JSON.parse(readFileSync(join(__dirname, '..', 'tools', 'tool-code-query', 'manifest.json'), 'utf-8'))
 assert(mf.inputSchema.properties.kind, 'F5 manifest 声明 kind')
 assert(Array.isArray(mf.inputSchema.allOf) && mf.inputSchema.allOf.length >= 1, 'F1 manifest 条件必填 allOf（callers/callees/impact 需 file）')
+// 复验 P3#2：body 建议指向的 locator 必须在 schema 里（此前照做被 allOf 挡）
+assert(mf.inputSchema.properties.locator && mf.inputSchema.properties.locators, '复验：manifest 声明 locator/locators')
+assert(JSON.stringify(mf.inputSchema.allOf).includes('"locator"'), '复验：body anyOf 含 locator')
 
 // 9. F3/F4（Phase2-b2）：mode=map/body 接线（参数校验层）
 r = await handle({ workspace_dir: '/x', mode: 'body' }, ctx)
@@ -113,8 +116,8 @@ assert(r.ok === false && /body requires/.test(r.message), 'F4 body 缺 file/symb
 // 狗粮r3（P3）：callers/callees 缺 symbol/line → 明确报错（不再下沉 call_chain 的模糊信息）
 const ccNoSym = await handle({ workspace_dir: '/x', mode: 'callers', file: 'a.js' }, ctx)
 assert(ccNoSym.ok === false && /requires symbol/.test(ccNoSym.message), '狗粮r3 callers 缺 symbol/line → 明确报错（得 ' + (ccNoSym.message || ccNoSym.error) + '）')
-r = await handle({ workspace_dir: '/x', mode: 'map' }, ctx)
-assert(r.ok === false && r.error === 'capability_unavailable', 'F3 map 无 repoMapService → capability_unavailable')
+r = await handle({ workspace_dir: join(__dirname, '..'), mode: 'map' }, ctx)
+assert(r.ok === false && r.error === 'capability_unavailable', 'F3 map 无 repoMapService → capability_unavailable（工作区存在时；不存在时先 invalid_input，见 Tier3 断言）')
 const badMode = await handle({ workspace_dir: '/x', mode: 'nope' }, ctx)
 assert(/\bmap\b/.test(badMode.message) && /\bbody\b/.test(badMode.message), 'F3/F4 非法 mode 提示含 map/body')
 assert(mf.inputSchema.properties.max_tokens && mf.inputSchema.properties.page_size, 'F3 manifest 声明 map 参数')
@@ -136,6 +139,13 @@ try { _bodyRes = await handle({ workspace_dir: _dir, mode: 'body', file: 'a.js',
 assert(_threw === null, 'F4 body 不抛异常（import 完整；曾因缺 readSymbolHandle 崩）: ' + (_threw && _threw.message))
 assert(_bodyRes && typeof _bodyRes === 'object', 'F4 body 返回对象')
 if (_bodyRes && _bodyRes.ok) assert(_bodyRes.boundaries && _bodyRes.boundaries.read_only === true, 'F4 body 结果含 boundaries（诚实边界，不回归）')
+// Tier3：body 接受 locator:{file_path,name}（schema 宣传、旧实现只认顶层 file/symbol）
+let _locThrew = null, _locRes
+try { _locRes = await handle({ workspace_dir: _dir, mode: 'body', locator: { file_path: 'a.js', name: 'foo' } }, _stubCtx) } catch (e) { _locThrew = e }
+assert(_locThrew === null && _locRes && _locRes.ok !== false && !/body requires file/.test(String((_locRes && _locRes.message) || '')), 'Tier3 body locator:{file_path,name} 可用（得 ok=' + JSON.stringify(_locRes && _locRes.ok) + ' msg=' + String((_locRes && _locRes.message) || '') + '）')
+// Tier3：不存在的工作区 map 不得渲染空图
+const _mapBad = await handle({ workspace_dir: '/nonexistent-tier3-ws', mode: 'map' }, ctx)
+assert(_mapBad && _mapBad.ok === false && (_mapBad.error === 'invalid_input' || _mapBad.code === 'invalid_input'), 'Tier3 map 不存在工作区 → invalid_input（得 ' + JSON.stringify(_mapBad && (_mapBad.error || _mapBad.code)) + '）')
 
 // 11. F6（专家 §9.7）：callers/callees 不得只取数组——须保留底层覆盖说明（截断/元数据/target）
 const _ccDir = mkdtempSync(join(tmpdir(), 'cq-cc-'))
@@ -248,6 +258,15 @@ assert(checkRepoMapStaleness(_dbStub(_aMtime + 1000), _stDir) === null, 'P1 陈�
 assert(checkRepoMapStaleness(_dbStub(_aMtime - 1000), _stDir) !== null, 'P1 陈旧检测：代码文件比索引新 → 报 stale')
 _wf(join(_stDir, 'README.md'), '# doc v2\n')
 assert(checkRepoMapStaleness(_dbStub(_aMtime + 1000), _stDir) === null, 'P1 陈旧检测：只更新 README 仍不报 stale')
+// trial2：.malongignore 排除目录与内置默认忽略目录不计入磁盘最大值（生成副本永不进索引）——旧实现恒报 stale 且 reindex 清不掉
+mkdirSync(join(_stDir, 'bundle-copy'), { recursive: true })
+_wf(join(_stDir, 'bundle-copy', 'gen.js'), 'export const g = 1\n')
+_wf(join(_stDir, '.malongignore'), 'bundle-copy/\n')
+assert(checkRepoMapStaleness(_dbStub(_aMtime + 1000), _stDir) === null, 'trial2 陈旧检测：.malongignore 排除目录里的新文件不算 stale')
+mkdirSync(join(_stDir, 'dist'), { recursive: true })
+_wf(join(_stDir, 'dist', 'out.js'), 'export const o = 1\n')
+assert(checkRepoMapStaleness(_dbStub(_aMtime + 1000), _stDir) === null, 'trial2 陈旧检测：内置默认忽略目录（dist）里的新文件不算 stale')
+assert(checkRepoMapStaleness(_dbStub(_aMtime - 1000), _stDir) !== null, 'trial2 陈旧检测：未忽略的代码文件仍比索引新 → 照常报 stale')
 
 console.log('=== test-code-query: ' + pass + ' passed, ' + fail + ' failed ===')
 process.exit(fail ? 1 : 0)

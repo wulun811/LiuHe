@@ -9,6 +9,70 @@ import { fileURLToPath } from 'node:url'
 
 const MATRIX_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'docs', 'Y004-工具排查矩阵.md')
 
+// 默认健康检查是给人判「是否健康」的，不是 dump 全量诊断：保留 FAIL/WARN/INFO/CLEANED，
+// PASS 只留计数；`detail:"full"` 才返回全部检查与 parser 热文件。
+function compactHealth(result) {
+  if (!result || !Array.isArray(result.checks) || result.checks.length <= 8) return result
+  const summary = { total: result.checks.length, pass: 0, warn: 0, fail: 0, other: 0 }
+  for (const c of result.checks) {
+    if (c.status === 'PASS') summary.pass++
+    else if (c.status === 'WARN') summary.warn++
+    else if (c.status === 'FAIL') summary.fail++
+    else summary.other++
+  }
+  const checks = result.checks.map(c => {
+    // PASS 只留 name/status，保留「哪些检查过了」的可读性；非 PASS 保留 detail 与修复线索。
+    if (c.status === 'PASS') return { name: c.name, status: c.status }
+    if (!Array.isArray(c.databases)) return c
+    const { databases, ...rest } = c
+    return { ...rest, databases_count: databases.length, ...(c.databases_omitted ? { databases_omitted: c.databases_omitted } : {}) }
+  })
+  const out = {
+    ...result,
+    checks_summary: summary,
+    checks,
+    checks_note: 'PASS checks show name/status only and parser diagnostics are summarized; pass detail="full" for full check details and parser identity.',
+  }
+  if (out.parser_identity?.daemon) {
+    const daemon = { ...out.parser_identity.daemon }
+    if (daemon.source_cache && Array.isArray(daemon.source_cache.hot_files)) {
+      const { hot_files, ...rest } = daemon.source_cache
+      daemon.source_cache = { ...rest, hot_files_omitted: hot_files.length }
+    }
+    if (daemon.stats && Array.isArray(daemon.stats.hot_files)) {
+      const { hot_files, ...rest } = daemon.stats
+      daemon.stats = { ...rest, hot_files_omitted: hot_files.length }
+    }
+    // trial2：compact 不只削 checks——parser_identity 的 daemon cache/stats 明细与 exe 路径/
+    // 哈希曾原样保留，是默认响应主体。无漂移时收成计数摘要；漂移时保留全量便于定位。
+    if (out.parser_identity?.drift?.detected !== true) {
+      const slimCount = (c) => {
+        if (!c || typeof c !== 'object') return c
+        const o = {}
+        for (const k of ['entries', 'hits', 'misses', 'hit_ratio']) if (c[k] !== undefined) o[k] = c[k]
+        if (c.hot_files_omitted !== undefined) o.hot_files_omitted = c.hot_files_omitted
+        return o
+      }
+      if (daemon.cache) daemon.cache = slimCount(daemon.cache)
+      if (daemon.source_cache) daemon.source_cache = slimCount(daemon.source_cache)
+      if (daemon.stats) daemon.stats = { ...(daemon.stats.by_language ? { by_language: daemon.stats.by_language } : {}), ...(daemon.stats.hot_files_omitted !== undefined ? { hot_files_omitted: daemon.stats.hot_files_omitted } : {}) }
+      delete daemon.exe_path
+      delete daemon.exe_size
+      delete daemon.exe_mtime_ms
+      const pi = { ...out.parser_identity, daemon }
+      delete pi.exe_path
+      delete pi.exe_size
+      delete pi.exe_mtime_ms
+      delete pi.resolved_bin_size
+      delete pi.resolved_bin_sha256
+      out.parser_identity = pi
+    } else {
+      out.parser_identity = { ...out.parser_identity, daemon }
+    }
+  }
+  return out
+}
+
 export async function handle(args, context) {
   const { runHealthCheck, stateDir } = context
   if (!runHealthCheck) {
@@ -148,7 +212,8 @@ export async function handle(args, context) {
     return { error: 'invalid_input', message: `Unknown action: ${action}`, valid_actions: ['check', 'matrix', 'restart', 'cleanup'], suggestion: 'Use action="check" (default) or one of the valid actions.' }
   }
 
-  // 默认：健康检查
+  // 默认：健康检查（默认 compact；detail="full" 才给全量诊断）
+  const fullDetail = args?.detail === 'full' || args?.full === true
   const result = await runHealthCheck()
   if (args?.stats) {
     result.usage_stats = readUsageStats()
@@ -167,5 +232,5 @@ export async function handle(args, context) {
     result.self_heal_hint = `Memory high (${memCheck.detail}). Try: health(action="restart") to reclaim memory.`
   }
 
-  return result
+  return fullDetail ? result : compactHealth(result)
 }

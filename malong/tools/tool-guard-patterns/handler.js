@@ -35,13 +35,14 @@ function loadProjectRules(workspaceDir, rulesetPath) {
   }
 }
 
-function mkViolation(rule, location) {
+function mkViolation(rule, location, suggestionOverride) {
+  const suggestion = suggestionOverride ?? rule.suggestion
   return {
     rule: rule.id,
     severity: rule.severity || 'warning',
     location,
     message: rule.message,
-    ...(rule.suggestion ? { suggestion: rule.suggestion } : {}),
+    ...(suggestion ? { suggestion } : {}),
   }
 }
 
@@ -109,7 +110,11 @@ async function checkRules(file, content, rules, langParser) {
           if (!rule.banned?.length) break
           for (const call of refs.filter(r => r.type === 'call')) {
             if (rule.banned.includes(call.name) || rule.banned.some(b => b.endsWith('.' + call.name))) {
-              violations.push(mkViolation(rule, { line: call.line }))
+              // Tier3：no-eval 的建议按语言给——JS 里推 ast.literal_eval（Python-only）是错的
+              const sug = rule.id === 'no-eval'
+                ? (ext === '.py' ? 'use ast.literal_eval or a safe parser' : 'use JSON.parse or a safe parser instead of eval/exec')
+                : undefined
+              violations.push(mkViolation(rule, { line: call.line }, sug))
             }
           }
           if (rule.banned.includes('debugger') && ['.js', '.mjs', '.cjs', '.ts', '.tsx'].includes(ext)) {

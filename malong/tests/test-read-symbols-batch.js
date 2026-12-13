@@ -80,6 +80,12 @@ const ctx = {}
   assert(rDir.error === 'DIR_AS_FILE' && rDir.code === 'DIR_AS_FILE', `⑥ 目录 → DIR_AS_FILE（得 ${rDir.error}）`)
   const rMiss = await handle({ workspace_dir: ws, locator: { file_path: 'no-such-file.js' } }, ctx)
   assert(rMiss.code === 'FILE_NOT_FOUND', `⑥ FILE_NOT_FOUND 带 code（得 ${rMiss.code}）`)
+  assert(typeof rMiss.suggestion === 'string' && rMiss.suggestion.length > 0, `trial2 FILE_NOT_FOUND 带 suggestion（得 ${rMiss.suggestion}）`)
+  const rSim = await handle({ workspace_dir: ws, locator: { file_path: 'nope/a.js' } }, ctx)
+  assert(rSim.code === 'FILE_NOT_FOUND' && /Did you mean: a\.js/.test(rSim.suggestion || ''), `trial2 FILE_NOT_FOUND 近似同名建议（得 ${rSim.suggestion}）`)
+  const symCtx = { codeIndexService: { initWorkspace: async () => {}, ensureFreshFile: async () => ({ auto_indexed: false }), getFileByPath: () => ({ index_state: 'fresh' }), getSymbolByStableId: () => null, findSymbolsInFile: () => [], getFileOutline: async () => ({ outline: [{ name: 'alpha', line: 1 }, { name: 'beta', line: 4 }] }) } }
+  const rSym = await handle({ workspace_dir: ws, locator: { file_path: 'a.js', name: 'noSuchSymbol' } }, symCtx)
+  assert(rSym.code === 'SYMBOL_NOT_FOUND' && /alpha:1/.test(rSym.suggestion || ''), `trial2 SYMBOL_NOT_FOUND 列出文件内符号（得 ${rSym.suggestion}）`)
 }
 
 // ── ⑦ r58: index_state 与 stale 自洽（旧实现恒 fresh + stale=true 矛盾）──

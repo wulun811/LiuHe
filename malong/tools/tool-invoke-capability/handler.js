@@ -5,17 +5,18 @@
 //   3. 顶层 workspace_dir/task_id 为边界，嵌套 args 不得覆盖；
 //   4. 只委派一次（不重试、不叠加效果）；原结果原样保留。
 import { existsSync } from 'node:fs'
-import { join, resolve, sep, dirname } from 'node:path'
+import { join, resolve, relative, sep, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { capabilityWhitelist, loadPositions, effectsOf } from '../../workflow/capability-catalog.js'
 import {
   getTask, makeError, assertTaskWritable, findOperation, payloadHash,
-  newOperationId, operationEvent, updateTaskCas, sha256Hex,
+  newOperationId, operationEvent, updateTaskCas, sha256Hex, normalizeErrorCode,
 } from '../entry-shared.js'
 import { ledgerClaim, ledgerLookup, ledgerRecord, ledgerRelease } from '../outlet-ledger.js'
 import { sanitizeAdvisory, collectAdvisoryFields, extractInvokeActions } from '../../workflow/action-map.js'
 import { validateArgsConservative } from '../outlet-schema.js'
 import { readonlyCapabilityViolation, readonlyError } from '../../workflow/readonly.js'
+import { normalizeWrittenFilePath } from '../../workflow/evidence.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const TOOLS_ROOT = resolve(join(__dirname, '..'))
@@ -33,6 +34,7 @@ function operationBrief(op) {
     operation_id: op.operation_id, request_id: op.request_id || null, state: op.state || null,
     tool: op.tool || null, updated: op.updated || null,
     ...(op.result_excerpt ? { result_excerpt: op.result_excerpt } : {}),
+    ...(Array.isArray(op.files) && op.files.length ? { files: op.files } : {}),
   }
 }
 
@@ -52,6 +54,18 @@ export function classifyDelegatedOutcome(result) {
     return { state: 'succeeded', error_code: null }
   }
   if (result.success === true || result.ok === true || (typeof result.status === 'string' && !/^(fail|failed|error)$/i.test(result.status))) {
+    return { state: 'succeeded', error_code: null }
+  }
+  // 0.7.3 复验 P1：写类结果标记同样是成功信号——fix_imports 返回 {file, issues, fixes_applied}，
+  // 没有 success/ok/status/exit_code 任何一枚，旧分类恒 indeterminate：op 永远 pending，
+  // complete 与 closure_mode=incomplete 都拒绝（任务锁死，只能 cancel→reopen）。失败标记已先行短路
+  // （上方 error/ok===false/status fail），带 txn_id 的失败回执（如 edit_failed）不会误判成功。
+  if ((result.fixes_applied != null && typeof result.fixes_applied === 'object')
+    || result.edits_applied != null
+    || result.files_written != null
+    || (typeof result.txn_id === 'string' && result.txn_id)
+    || (typeof result.transaction_id === 'string' && result.transaction_id)
+    || Array.isArray(result.written_files)) {
     return { state: 'succeeded', error_code: null }
   }
   return { state: 'indeterminate', error_code: null }
@@ -87,10 +101,59 @@ function replayOutlet(hit, { workspaceDir, name, reqId, payload_hash, effects })
   return makeError('request_unresolved', 'request_id ' + reqId + ' has an unresolved outlet operation (' + priorState + '); refusing to blindly replay.', 'Inspect the workspace state left by that call (it may have partially applied); to force a fresh attempt use a NEW request_id — same-id replay stays closed.')
 }
 
+// 0.7.2 复验 P1：委派写操作必须把文件表落进任务账本——只记 effects 会让 writeScopeUnknown
+// 恒真、任务永远无法 validated。文件表从原结果确定性抽取（file/files/results/diff 头/receipt…），
+// 结果里实在没有才回退到入参定位（edit_batch.file、edit_transaction.file/file_edits…）。
+export function extractWrittenFiles(result, rawArgs, workspaceDir) {
+  const out = []
+  const seen = new Set()
+  const push = (p) => {
+    let v = typeof p === 'string' ? p : (p && typeof p === 'object' ? (p.file_path || p.file || p.path || p.canonical_path) : null)
+    if (typeof v !== 'string') return
+    v = v.trim()
+    if (workspaceDir && (v.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(v))) {
+      const rel = relative(resolve(workspaceDir), resolve(v))
+      if (rel.startsWith('..' + sep) || rel === '..') return
+      v = rel
+    }
+    const f = normalizeWrittenFilePath(v)
+    if (f && !seen.has(f)) { seen.add(f); out.push(f) }
+  }
+  const fromList = (list) => { if (Array.isArray(list)) for (const e of list) push(e) }
+  if (result && typeof result === 'object') {
+    push(result)
+    fromList(result.files)
+    fromList(result.results)
+    fromList(result.file_edits)
+    fromList(result.reverse)
+    fromList(result.receipt?.files)
+    push(result.target?.canonical_path)
+    push(result.canonical_path)
+    for (const bag of [result.intended_files, result.file_hashes]) {
+      if (bag && typeof bag === 'object' && !Array.isArray(bag)) for (const k of Object.keys(bag)) push(k)
+    }
+    if (typeof result.diff === 'string') {
+      for (const m of result.diff.matchAll(/^--- a\/(.+)$/gm)) push(m[1])
+      for (const m of result.diff.matchAll(/^\+\+\+ b\/(.+)$/gm)) push(m[1])
+    }
+  }
+  if (!out.length && rawArgs && typeof rawArgs === 'object') {
+    push(rawArgs.file)
+    push(rawArgs.file_path)
+    push(rawArgs.locator?.file_path)
+    fromList(rawArgs.file_edits)
+    fromList(rawArgs.files)
+    if (Array.isArray(rawArgs.writes)) for (const w of rawArgs.writes) push(w?.locator?.file_path || w?.file_path || w?.file)
+  }
+  return out.slice(0, 500)
+}
+
 function recordInvokeOp(workspaceDir, taskId, expectedRevision, base, outcome) {
   const now = new Date().toISOString()
   const finalOp = {
     ...base, state: outcome.state, updated: now,
+    ...(outcome.no_write ? { no_write: true } : {}),
+    ...(Array.isArray(outcome.files) && outcome.files.length ? { files: outcome.files } : {}),
     ...(outcome.error_code ? { error_code: outcome.error_code } : {}),
     ...(outcome.result !== undefined ? { result_digest: 'sha256:' + sha256Hex(safeJson(outcome.result)), result_excerpt: resultExcerpt(outcome.result) } : {}),
   }
@@ -101,9 +164,16 @@ function recordInvokeOp(workspaceDir, taskId, expectedRevision, base, outcome) {
 }
 
 export async function handle(args, context) {
-  const workspaceDir = args?.workspace_dir
+  // DSH friction fix: top-level workspace_dir absent but nested
+  // args.workspace_dir present -> promote the nested value. Promotion only
+  // fills an ABSENT top level; an explicit top-level value remains the sole
+  // boundary (conflict warnings below unchanged).
+  const nestedArgs0 = (args?.args && typeof args.args === 'object' && !Array.isArray(args.args)) ? args.args : null
+  const promotedWs = (typeof args?.workspace_dir !== 'string' || !args.workspace_dir)
+    && typeof nestedArgs0?.workspace_dir === 'string' && nestedArgs0.workspace_dir ? nestedArgs0.workspace_dir : null
+  const workspaceDir = promotedWs || args?.workspace_dir
   if (typeof workspaceDir !== 'string' || !workspaceDir) {
-    return makeError('missing_parameter', 'workspace_dir is required', 'Pass the absolute project root path.')
+    return makeError('missing_parameter', 'workspace_dir is required', 'Pass the absolute project root path at the top level (or as args.workspace_dir, promoted only when the top level is absent).')
   }
   if (!existsSync(workspaceDir)) {
     return makeError('invalid_input', 'workspace_dir not found: ' + workspaceDir)
@@ -132,21 +202,23 @@ export async function handle(args, context) {
   const nestedWs = typeof rawArgs?.workspace_dir === 'string' && rawArgs.workspace_dir ? rawArgs.workspace_dir : null
   const wsConflict = !!(nestedWs && resolve(nestedWs) !== resolve(workspaceDir))
   const workspaceWarnings = wsConflict
-    ? [{ code: 'workspace_dir_ignored', message: 'args.workspace_dir (' + nestedWs + ') was ignored; the top-level workspace_dir (' + workspaceDir + ') is authoritative.', effective_workspace_dir: workspaceDir }]
-    : []
-  const taskId = typeof args?.task_id === 'string' && args.task_id ? args.task_id : null
+    ? [{ code: 'workspace_dir_ignored', message: 'args.workspace_dir (' + nestedWs + ') was ignored because an explicit top-level workspace_dir (' + workspaceDir + ') was also given and is authoritative (nested values are promoted only when the top level is absent).', effective_workspace_dir: workspaceDir }]
+    : (promotedWs ? [{ code: 'workspace_dir_promoted', message: 'Top-level workspace_dir was absent; args.workspace_dir (' + promotedWs + ') was promoted to the effective workspace_dir.', effective_workspace_dir: workspaceDir }] : [])
+  const promotedTask = !(typeof args?.task_id === 'string' && args.task_id) && typeof rawArgs?.task_id === 'string' && rawArgs.task_id ? rawArgs.task_id : null
+  if (promotedTask) workspaceWarnings.push({ code: 'task_id_promoted', message: 'Top-level task_id was absent; args.task_id (' + promotedTask + ') was promoted.', task_id: promotedTask })
+  const taskId = (typeof args?.task_id === 'string' && args.task_id ? args.task_id : null) || promotedTask
   const task = taskId ? getTask(workspaceDir, taskId) : null
   if (taskId && !task) {
     if (wsConflict && getTask(nestedWs, taskId)) {
       return makeError(
         'task_workspace_mismatch',
         'Task ' + taskId + ' exists in workspace ' + nestedWs + ' (your args.workspace_dir), not in ' + workspaceDir + ' (the top-level workspace_dir).',
-        'Pass workspace_dir="' + nestedWs + '" at the TOP level of invoke_capability — the top-level value is the task/workspace boundary; the nested args.workspace_dir is ignored.'
+        'Pass workspace_dir="' + nestedWs + '" at the TOP level of invoke_capability. An explicit top-level workspace_dir is authoritative and a nested args.workspace_dir cannot override it (nested values are promoted only when the top level is absent); here a top-level value was also given, so the nested one was ignored.'
       )
     }
     return makeError(
       'unknown_task',
-      'Task ' + taskId + ' not found in workspace_dir ' + workspaceDir + (wsConflict ? ' (your args.workspace_dir ' + nestedWs + ' is ignored — the top-level workspace_dir is authoritative)' : ''),
+      'Task ' + taskId + ' not found in workspace_dir ' + workspaceDir + (wsConflict ? ' (your args.workspace_dir ' + nestedWs + ' was ignored because an explicit top-level workspace_dir was also given)' : ''),
       'Task and workspace must match; start a code_task here or drop task_id.'
     )
   }
@@ -274,6 +346,7 @@ export async function handle(args, context) {
   let result
   try {
     result = await mod.handle(delegatedArgs, context || {})
+    normalizeErrorCode(result)
   } catch (e) {
     const crash = { state: 'failed', error_code: 'delegate_failed' }
     if (taskId && sideEffect) recordInvokeOp(workspaceDir, taskId, taskRevision, taskOp || opSeed(), crash)
@@ -284,17 +357,25 @@ export async function handle(args, context) {
     return makeError('delegate_failed', name + ' threw: ' + (e?.message || String(e)), 'The original tool crashed; adjust inputs or report via feedback.')
   }
   const outcome = classifyDelegatedOutcome(result)
+  // 0.7.3 复验 P1：文件表抽取不再挂 succeeded——indeterminate/failed 时对账更需要候选文件
+  //（挂 succeeded 时 effect review 只能说 affected files (none recorded)，无从 code_read 核对）
+  // 0.7.4 复验 P3-2：委派显式声明 written===false 且执行成功 → 没真写：不记文件、op 落 no_write，
+  // 不进 written_files/覆盖义务（analysis-only 调用、unsupported 语言、守卫挡写都属此类）。
+  const declaredNoWrite = outcome.state === 'succeeded' && result && typeof result === 'object' && result.written === false
+  const writtenFiles = declaredNoWrite ? [] : (effects.includes('workspace_write') ? extractWrittenFiles(result, rawArgs, workspaceDir) : [])
   const verification = verificationOf(result)
   let ledgerHit = null
   let ledgerWarning = ledgerWarningPre
   if (taskId && sideEffect) {
-    const fin = recordInvokeOp(workspaceDir, taskId, taskRevision, taskOp || opSeed(), { ...outcome, result })
+    const fin = recordInvokeOp(workspaceDir, taskId, taskRevision, taskOp || opSeed(), { ...outcome, result, ...(declaredNoWrite ? { no_write: true } : {}), ...(writtenFiles.length ? { files: writtenFiles } : {}) })
     if (!fin.ok) ledgerWarning = 'post-delegation task-state commit failed (' + fin.code + '): retry the same request_id to reconcile.'
   } else if (!taskId && sideEffect && reqId) {
     // N02：成功 / 失败 / 不确定一律落终态（旧实现只在 succeeded 落账 → 其余状态可被重放，实测双执行）
     ledgerHit = ledgerRecord(workspaceDir, {
       request_id: reqId, tool: name, payload_hash, effects,
       state: outcome.state, ok: outcome.state === 'succeeded',
+      ...(declaredNoWrite ? { no_write: true } : {}),
+      ...(writtenFiles.length ? { files: writtenFiles } : {}),
       ...(outcome.error_code ? { error_code: outcome.error_code } : {}),
       result_digest: 'sha256:' + sha256Hex(safeJson(result)), result_excerpt: resultExcerpt(result),
       created: new Date().toISOString(),
@@ -335,7 +416,10 @@ export async function handle(args, context) {
     ...(nextActions.length ? { next_actions: nextActions } : {}),
     ...(verification ? { verification_result: verification } : {}),
     operation_succeeded: outcome.state === 'succeeded' ? true : outcome.state === 'failed' ? false : null,
-    wiring_status: pos.status || 'unknown',
+    // 调用结果自己的接线状态：delegated=true 表示这次真的委派到了原实现。
+    // 旧名 wiring_status 已移除；它原来表示「classic 快捷位承接度」，不是调用结果。
+    invocation_wiring: { delegated: true, shortcut_status: pos.status || 'unknown' },
+    shortcut_wiring_status: pos.status || 'unknown',
     effects,
     result,
     execution: {

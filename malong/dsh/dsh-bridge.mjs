@@ -1,8 +1,13 @@
 // malong-dsh-bridge — LiuHe DSH adapter plugin (cordis)
 // Self-contained minimal MCP stdio client: spawns mcp-server.js → registers malong__* tools →
-// auto-injects workspace_dir = current session workspace (exec.agent.session.header.cwd) on
-// every call. Explicit workspace_dir from the model is respected; the tool schema marks
-// workspace_dir optional (DSH side).
+// determines workspace_dir on every call: explicit value wins, then the last explicit
+// workspace remembered for this agent's live cwd, then the live cwd itself
+// (ctx.get("workingDirectory") projection — follows cd and is per-subagent; ensure() is the
+// fallback, session header.cwd the last resort). Only successful explicit calls are remembered.
+// Responses resolved without an explicit workspace carry workspace_source (plus
+// workspace_source_debug when live-cwd resolution degraded). Responses
+// resolved without an explicit workspace carry workspace_source so the model can see it.
+// the tool schema marks workspace_dir optional (DSH side).
 // Structured output: when content is a single text block and valid JSON, it is parsed into
 // structuredContent so the model sees the object directly (including the {error:{code,message}}
 // envelope) without manual JSON.parse.
@@ -319,6 +324,7 @@ async function apply(ctx, config) {
   if (disposed) return
   logger("bridge ready (" + tools.length + " tools, version=" + BRIDGE_VERSION + ")")
 
+  const lastExplicitWsBySessionCwd = new Map()
   let registered = 0
   for (const tool of tools) {
     const rawName = tool.name
@@ -326,23 +332,74 @@ async function apply(ctx, config) {
     if (parameters && typeof parameters === "object" && parameters.properties?.workspace_dir) {
       parameters = JSON.parse(JSON.stringify(parameters))
       const prop = parameters.properties.workspace_dir
-      prop.description = `${prop.description ?? ""} (DSH bridge: optional; omitted when the current session workspace is used automatically)`
+      prop.description = `${prop.description ?? ""} (DSH bridge: optional; when omitted, reuses the last explicit workspace in this session, else the session workspace)`
       const required = Array.isArray(parameters.required) ? parameters.required.filter((k) => k !== "workspace_dir") : parameters.required
       if (Array.isArray(required) && required.length === 0) delete parameters.required
       else if (Array.isArray(required)) parameters.required = required
     }
     const execute = async (args, exec) => {
       const rawArgs = typeof args === "object" && args !== null ? { ...args } : {}
+      // invoke_capability nested promotion: models naturally put the inner
+      // tool's workspace_dir/task_id/request_id inside args. When the top
+      // level is absent, promote the nested value BEFORE the session-cwd
+      // default below (explicit intent beats default); an explicit top-level
+      // value is never overridden.
+      if (rawName === "invoke_capability" && rawArgs.args && typeof rawArgs.args === "object") {
+        for (const k of ["workspace_dir", "task_id", "request_id"]) {
+          if ((rawArgs[k] === void 0 || rawArgs[k] === "") && typeof rawArgs.args[k] === "string" && rawArgs.args[k]) {
+            rawArgs[k] = rawArgs.args[k]
+          }
+        }
+      }
+      // Session memory, keyed by agent + LIVE working directory.
+      // 复验 P1 根因：bridge 只 inject=["tools"]，直接访问 ctx.workingDirectory 不可达，
+      // ensure 分支从未运行还被 catch{} 吞掉 → 永远回落 header.cwd（创建时冻结、子 agent 继承）。
+      // 修：经 ctx.get("workingDirectory")（免 inject 读取）优先取同步投影 get(session)
+      // （含 cd 后已提交目录、无 fs IO），退回 ensure(agent)，再退回 header.cwd；
+      // 降级原因写进 workspace_source_debug，不再静默。
+      // 记忆键 = agent 身份（session id 优先）+ 活 cwd：子 agent 各自一套，不串父会话记忆。
+      // 记忆只在调用成功后写入（见 request 之后），且写入前校验路径存在。
+      let liveCwd = null
+      let cwdDebug = null
+      let wdSvc = null
+      try { wdSvc = (typeof ctx?.get === "function" ? ctx.get("workingDirectory") : null) || ctx?.workingDirectory || null } catch (e) { cwdDebug = "workingDirectory service access failed: " + (e?.message || String(e)) }
+      if (wdSvc && exec?.agent) {
+        try { if (typeof wdSvc.get === "function") liveCwd = wdSvc.get(exec.agent.session) } catch (e) { cwdDebug = "workingDirectory.get failed: " + (e?.message || String(e)) }
+        if ((typeof liveCwd !== "string" || !liveCwd) && typeof wdSvc.ensure === "function") {
+          try { liveCwd = await wdSvc.ensure(exec.agent, exec.signal) } catch (e) { cwdDebug = (cwdDebug ? cwdDebug + "; " : "") + "workingDirectory.ensure failed: " + (e?.code || e?.message || String(e)) }
+        }
+      } else if (!wdSvc) {
+        cwdDebug = cwdDebug || "workingDirectory service unavailable; falling back to session header.cwd"
+      }
+      const headerCwd = exec?.agent?.session?.header?.cwd
+      const sessionKey = (typeof liveCwd === "string" && liveCwd) ? liveCwd : headerCwd
+      if (!liveCwd && typeof headerCwd === "string" && headerCwd && !cwdDebug) cwdDebug = "live cwd unavailable; using session header.cwd"
+      const hasSessionKey = typeof sessionKey === "string" && sessionKey.length > 0
+      const agentKey = (typeof exec?.agent?.session?.id === "string" && exec.agent.session.id) ? "s:" + exec.agent.session.id : (exec?.agent?.id != null && exec.agent.id !== "") ? "a:" + String(exec.agent.id) : "anon"
+      const memoryKey = hasSessionKey ? agentKey + "::" + sessionKey : null
+      const explicitWs = (typeof rawArgs.workspace_dir === "string" && rawArgs.workspace_dir) ? rawArgs.workspace_dir : null
+      let workspaceSource = explicitWs ? "explicit" : null
+      if (!explicitWs && memoryKey && lastExplicitWsBySessionCwd.has(memoryKey)) {
+        rawArgs.workspace_dir = lastExplicitWsBySessionCwd.get(memoryKey)
+        workspaceSource = "memory"
+      }
       const missing = rawArgs.workspace_dir === void 0 || rawArgs.workspace_dir === ""
-      const sessionCwd = exec?.agent?.session?.header?.cwd
-      if (missing && typeof sessionCwd === "string" && sessionCwd.length > 0) {
-        rawArgs.workspace_dir = sessionCwd
+      if (missing && hasSessionKey) {
+        rawArgs.workspace_dir = sessionKey
+        workspaceSource = "session-default"
       }
       const result = await request("tools/call", { name: rawName, arguments: rawArgs })
+      // 复验 P1：只在调用成功后写记忆，且路径必须真实存在 — 一次手误的路径不再污染后续裸调用
+      const rememberExplicit = (structured) => {
+        if (!explicitWs || !memoryKey || !existsSync(explicitWs)) return
+        if (structured && typeof structured === "object" && !Array.isArray(structured) && (structured.ok === false || structured.error != null)) return
+        lastExplicitWsBySessionCwd.set(memoryKey, explicitWs)
+      }
       if (!Array.isArray(result?.content)) {
         const rendered = result && "toolResult" in result ? JSON.stringify(result.toolResult) : "(no output)"
         const text = typeof rendered === "string" ? rendered : "(no output)"
         if (result?.isError === true) throw new Error(text)
+        rememberExplicit(result && "toolResult" in result ? result.toolResult : undefined)
         return { content: [{ type: "text", text }] }
       }
       const text = extractText(result.content, rawName)
@@ -359,8 +416,21 @@ async function apply(ctx, config) {
           structuredContent = void 0
         }
       }
+      // 可见性（DSH 体检 P1）：非显式解析出的 workspace 必须在响应里自报来源，
+      // 否则模型拿着别的项目的 task_id 读写也看不出边界错位。
+      rememberExplicit(structuredContent)
+      let outContent = result.content
+      if ((workspaceSource && workspaceSource !== "explicit") || cwdDebug) {
+        const note = { ...(workspaceSource ? { workspace_source: workspaceSource } : {}), workspace_dir: rawArgs.workspace_dir, ...(workspaceSource === "memory" ? { remembered_for_cwd: sessionKey } : {}), ...(cwdDebug ? { workspace_source_debug: cwdDebug } : {}) }
+        if (structuredContent !== void 0 && structuredContent && typeof structuredContent === "object" && !Array.isArray(structuredContent)) {
+          structuredContent = { ...structuredContent, ...note }
+          if (singleText) outContent = [{ type: "text", text: JSON.stringify(structuredContent) }]
+        } else if (singleText && typeof result.content[0].text === "string") {
+          outContent = [{ type: "text", text: result.content[0].text + "\n[bridge: workspace_dir=" + rawArgs.workspace_dir + " via " + workspaceSource + (cwdDebug ? "; " + cwdDebug : "") + "]" }]
+        }
+      }
       return {
-        content: result.content,
+        content: outContent,
         ...structuredContent !== void 0 ? { structuredContent } : {},
         ...structuredContent === void 0 && result.structuredContent !== void 0 ? { structuredContent: result.structuredContent } : {},
       }

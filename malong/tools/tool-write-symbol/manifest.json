@@ -96,6 +96,10 @@
         "type": "boolean",
         "description": "Bypass base_version requirement (audited). Only for deliberate full-file overwrites."
       },
+      "allow_protected_path": {
+        "type": "boolean",
+        "description": "Confirm intentional write to a protected path (node_modules/.env/...); first attempt returns PATH_BLOCKED with confirm_required."
+      },
       "safety": {
         "type": "object",
         "description": "Safety knobs",

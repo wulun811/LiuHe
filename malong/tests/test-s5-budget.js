@@ -41,6 +41,21 @@ let r = await statusMod.handle({ workspace_dir: WS })
 assert(r.observation.tasks.length === 20, `code_status 列 20 个任务（得 ${r.observation.tasks.length}）`)
 assert(r.observation.tasks_truncated === true, 'code_status tasks_truncated=true')
 assert(r.observation.tasks[0].task_id === 't24', 'code_status 显示最新任务（created 倒序）')
+// 分页：offset/limit 直接切片；没更多时 next_offset=null
+r = await statusMod.handle({ workspace_dir: WS, limit: 5, offset: 20 })
+assert(r.observation.tasks.length === 5 && r.observation.tasks_total === 25 && r.observation.tasks_has_more === false && r.observation.tasks_next_offset === null, 'code_status offset=20/limit=5 返回最后一页')
+r = await statusMod.handle({ workspace_dir: WS, limit: 5, offset: 10 })
+assert(r.observation.tasks.length === 5 && r.observation.tasks_has_more === true && r.observation.tasks_next_offset === 15, 'code_status 分页给 next_offset')
+r = await statusMod.handle({ workspace_dir: WS, limit: 0 })
+assert(r.error === 'invalid_input', 'code_status limit=0 拒绝（得 ' + JSON.stringify(r.error) + '）')
+r = await statusMod.handle({ workspace_dir: WS, offset: -1 })
+assert(r.error === 'invalid_input', 'code_status offset=-1 拒绝（得 ' + JSON.stringify(r.error) + '）')
+// trial2：列表项带 lifecycle/created 供分诊；翻页/越界都有可直接执行的 next_action
+r = await statusMod.handle({ workspace_dir: WS, limit: 5, offset: 0 })
+assert(r.observation.tasks[0].lifecycle === 'active' && typeof r.observation.tasks[0].created === 'string', `trial2 列表项带 lifecycle/created（得 ${JSON.stringify(r.observation.tasks[0].lifecycle)}/${JSON.stringify(r.observation.tasks[0].created)}）`)
+assert(r.next_action?.tool === 'code_status' && r.next_action?.args?.offset === 5, `trial2 列表 next_action 可直接翻下一页（得 ${JSON.stringify(r.next_action)}）`)
+r = await statusMod.handle({ workspace_dir: WS, limit: 5, offset: 999 })
+assert(r.observation.tasks.length === 0 && /beyond the 25 task/.test(r.next_step || '') && r.next_action?.args?.offset === 0, `trial2 offset 越界指回第一页（得 step=${r.next_step} action=${JSON.stringify(r.next_action)}）`)
 // 第二轮审查：active_count 必须排除 cancelled
 {
   const c = { task_id: 'tc', revision: 1, route: 'change', lifecycle: 'cancelled', node: 'cancelled', materials: [], operations: [], evidence: [], workspace_dir: WS, goal: 'cancelled', created: new Date(1700000099000).toISOString() }

@@ -24,6 +24,10 @@ export async function handle(args, context) {
   if (args?.relevantEntities != null && !Array.isArray(args.relevantEntities)) {
     return { error: 'invalid_input', message: 'relevantEntities must be an array of strings' }
   }
+  // Tier3：不存在的工作区是 invalid_input，不是「未索引」也不是空图（路径打错≠空项目）
+  if (!existsSync(workspaceDir)) {
+    return { error: 'invalid_input', message: `workspace_dir not found: ${workspaceDir}`, suggestion: 'Pass an existing absolute project root path.' }
+  }
 
   // 检查 workspace 是否已索引
   const dbPath = join(getWorkspaceDir(workspaceDir), 'code-index.db')

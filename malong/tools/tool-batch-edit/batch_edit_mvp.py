@@ -309,18 +309,27 @@ def detect_unicode_mismatch(content: str, old_string: str) -> Optional[Dict]:
     }
 
 
-def generate_diff(original: str, modified: str, file_path: str) -> str:
+def generate_diff(original: str, modified: str, file_path: str, workspace_dir=None) -> str:
     """生成 unified diff"""
     # 11#2：splitlines() 不带 keepends + '\n'.join——旧实现 keepends=True（内容行带 \n）
     # 却 lineterm=''（---/+++/@@ 头行不带 \n）再 ''.join，头行挤成一行不可读
     original_lines = original.splitlines()
     modified_lines = modified.splitlines()
 
+    # Tier3：diff 头用工作区相对路径而非 basename——a/src/legacy.js 不是 a/legacy.js。
+    # 无 workspace_dir 时相对路径原样用，绝对路径回退 basename（直接 CLI 兼容）。
+    display_path = str(file_path).replace('\\', '/')
+    if workspace_dir:
+        display_path = os.path.relpath(str(file_path), str(workspace_dir)).replace('\\', '/')
+    elif os.path.isabs(display_path):
+        display_path = os.path.basename(display_path)
+    if display_path.startswith('./'):
+        display_path = display_path[2:]
     diff = difflib.unified_diff(
         original_lines,
         modified_lines,
-        fromfile=f"a/{os.path.basename(file_path)}",
-        tofile=f"b/{os.path.basename(file_path)}",
+        fromfile=f"a/{display_path}",
+        tofile=f"b/{display_path}",
         lineterm=''
     )
 
@@ -335,7 +344,7 @@ class EditResultEncoder(json.JSONEncoder):
         return super().default(obj)
 
 
-def batch_edit(file_path: str, edits_data: List[Dict], dry_run: bool = False, backup: bool = False, partial: bool = False, no_write: bool = False) -> Dict:
+def batch_edit(file_path: str, edits_data: List[Dict], dry_run: bool = False, backup: bool = False, partial: bool = False, no_write: bool = False, workspace_dir=None) -> Dict:
     """
     批量编辑主函数
     
@@ -466,7 +475,7 @@ def batch_edit(file_path: str, edits_data: List[Dict], dry_run: bool = False, ba
                 ))
             if matches:
                 final_content = apply_edits(original_content, matches)
-                diff = generate_diff(original_content, final_content, file_path)
+                diff = generate_diff(original_content, final_content, file_path, workspace_dir)
                 if not dry_run and not no_write:
                     if backup:
                         import shutil
@@ -550,7 +559,7 @@ def batch_edit(file_path: str, edits_data: List[Dict], dry_run: bool = False, ba
     
     # 应用 edits（基于原始快照，不支持链式替换 A→B→C）
     final_content = apply_edits(original_content, matches)
-    diff = generate_diff(original_content, final_content, file_path)
+    diff = generate_diff(original_content, final_content, file_path, workspace_dir)
 
     if dry_run:
         return {
@@ -608,6 +617,8 @@ def main():
                         help="Apply successful edits even if some fail")
     parser.add_argument("--no-write", action="store_true",
                         help="Compute final_content but do not write (delegate write to JS runtime)")
+    parser.add_argument("--workspace-dir", type=str, default=None,
+                        help="Workspace root for workspace-relative diff headers")
     
     args = parser.parse_args()
     
@@ -629,7 +640,7 @@ def main():
         parser.print_help()
         sys.exit(1)
     
-    result = batch_edit(args.file, edits_data, dry_run=args.dry_run, backup=args.backup, partial=args.partial, no_write=args.no_write)
+    result = batch_edit(args.file, edits_data, dry_run=args.dry_run, backup=args.backup, partial=args.partial, no_write=args.no_write, workspace_dir=args.workspace_dir)
     
     # 输出：JSON 到 stdout，状态到 stderr
     print(json.dumps(result, indent=2, ensure_ascii=False, cls=EditResultEncoder))

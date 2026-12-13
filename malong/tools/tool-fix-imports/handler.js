@@ -89,9 +89,15 @@ export async function handle(args, context) {
   // R8：无规则语言（.go/.java/未知后缀）显式不支持——旧实现 analyzeFileAST/analyzeFile 对 go 无
   // import 规则 → undefined_symbols 全量垃圾，LLM 会被误导去"修复"。返回 supported:false 而非空壳。
   if (!SUPPORTED_LANGS.has(lang)) {
+    // 0.7.4 复验 P3-2：.rb 等语言名别只说 unknown——按扩展名给可读标签（仅展示不参与分支）
+    const langLabel = lang !== 'unknown' ? lang : ({ rb: 'ruby' }[file.split('.').pop()?.toLowerCase()] || 'unknown')
     return {
-      file, language: lang, supported: false,
-      note: `${lang} analysis not implemented; results omitted to avoid false positives`,
+      // success=true = 委派执行完成（invoke 分类器口径）；是否不支持看 supported，别把「跑完了」误归 indeterminate
+      success: true,
+      // written=false = 一行未改（invoke 据此不把该文件记进 written_files/覆盖义务）
+      written: false,
+      file, language: langLabel, supported: false,
+      note: `${langLabel} analysis not implemented; results omitted to avoid false positives`,
       issues: [], fixes_applied: null,
     }
   }
@@ -250,13 +256,30 @@ export async function handle(args, context) {
     if (lang !== 'rust') {
       // 8：Rust 只报告不给 transaction_ready 删除补丁——启发式有误报（trait/re-export），防用户盲用破坏代码
       // Y001-S2: block 类型整块删除（多行 import 全未用）
+      // 0.7.3 复验 P3：整行/整块删除的提案必须连尾随换行一并删（否则经补丁管线 apply 后留空行，
+      // 与直调 auto_fix 的删行口径分叉，code_maintain apply 实测文件头 \n\n）；顶部连续删除覆盖
+      // 第 0 行时，最后被删的一块再吞掉其后的空行（与 applyRemovals 行头收拢同口径）。
+      const deletedIdxForTop = new Set()
+      for (const r of removals) {
+        if (r.type === 'block') { for (let k = r.startIdx; k <= r.endIdx; k++) deletedIdxForTop.add(k) }
+        else if (r.type === 'whole') deletedIdxForTop.add(r.lineIdx)
+      }
+      let topEndIdx = -1
+      while (deletedIdxForTop.has(topEndIdx + 1)) topEndIdx++
+      let topTrailingBlanks = ''
+      if (topEndIdx >= 0) { let k = topEndIdx + 1; while (k < lines.length && lines[k].trim() === '') { topTrailingBlanks += '\n'; k++ } }
+      const lineSuffix = (idx) => (idx < lines.length - 1 ? '\n' : '')
       for (const r of removals) {
         if (r.type === 'block') {
-          transactionReady.push({ file, old_string: r.oldText, new_string: '' })
+          let oldText = r.oldText + lineSuffix(r.endIdx)
+          if (r.endIdx === topEndIdx) oldText += topTrailingBlanks
+          transactionReady.push({ file, old_string: oldText, new_string: '' })
         } else if (r.type === 'partial') {
           transactionReady.push({ file, old_string: r.oldLine, new_string: r.newLine })
         } else {
-          transactionReady.push({ file, old_string: r.oldLine, new_string: '' })
+          let oldLine = r.oldLine + lineSuffix(r.lineIdx)
+          if (r.lineIdx === topEndIdx) oldLine += topTrailingBlanks
+          transactionReady.push({ file, old_string: oldLine, new_string: '' })
         }
       }
     }
@@ -309,7 +332,10 @@ export async function handle(args, context) {
     }
   }
 
-  const result = { file, issues, fixes_applied: fixesApplied }
+  // success=true = 分析/修复委派执行完成（invoke 分类器据此落 succeeded）；具体写没写看 fixes_applied/issues
+  // written：auto_fix 真落盘改动才算——fixesApplied 被守卫/锁/并发改动清空（null）或三计数全零 = 没写
+  const writtenNow = fixesApplied !== null && ((fixesApplied.imports_added || 0) + (fixesApplied.imports_removed || 0) + (fixesApplied.imports_trimmed || 0)) > 0
+  const result = { success: true, written: writtenNow, file, issues, fixes_applied: fixesApplied }
   if (!autoFix && transactionReady.length > 0) {
     result.transaction_ready = transactionReady
   }
@@ -321,6 +347,9 @@ export async function handle(args, context) {
   if (issues.length === 0) {
     result.hint = 'No import issues found. If you recently changed function signatures, use impact_analysis to check for broken callers.'
     result.next_step = 'Check dead code: sweep_dead_code()'
+  } else if (fixesApplied && (fixesApplied.imports_added > 0 || fixesApplied.imports_removed > 0 || (fixesApplied.imports_trimmed || 0) > 0)) {
+    // Tier3：auto_fix 已落盘就别再让人「用 edit_transaction 修」一遍——说清已修了什么、verify 即可
+    result.next_step = `Auto-fixed: +${fixesApplied.imports_added} import(s) added, -${fixesApplied.imports_removed} removed, ~${fixesApplied.imports_trimmed || 0} trimmed. Verify: test_bridge(action="run")`
   } else {
     result.next_step = `Fix ${issues.length} issue(s) via edit_transaction, then verify: test_bridge(action="run")`
   }
@@ -352,7 +381,10 @@ function computeRemovals(imports, usedSymbols, lines, content, issues) {
     if (imp.kind === 'side-effect' || !imp.name) continue
     // 10（F1）：unused 判定加文本扫描——捕获 net.createConnection / new X() / 值传递等非调用用法。
     // 旧实现只看 usedSymbols（仅 call）→ default/namespace 导入经成员访问被误报 unused（如 net）
-    const isUnused = !usedSymbols.has(imp.name) && !isImportNameUsed(imp.name, lines, importLineSet, blockLineSet) && !imp.name.startsWith('_')
+    // 复验 P3：JS 默认导入未使用是真死导入（与 sweep_dead_code 同口径），旧下划线豁免整体放行；
+    // 仅 JS/TS 裸 `_` 不豁免，`_foo` 与 Python 的 `_`（gettext 惯例）仍豁免。
+    const underscoreExempt = imp.name.startsWith('_') && !(imp.name === '_' && /^import\s/.test(imp.statement || '') && /\sfrom\s/.test(imp.statement || ''))
+    const isUnused = !usedSymbols.has(imp.name) && !isImportNameUsed(imp.name, lines, importLineSet, blockLineSet) && !underscoreExempt
     if (!isUnused) continue
     const key = imp.key || `l${imp.line}`
     if (!groups.has(key)) groups.set(key, { line: imp.line, statement: imp.statement, stmtStart: imp.stmtStart, stmtEnd: imp.stmtEnd, specs: [], total: 0, multiLine: imp.multiLine === true, continuation: imp.continuation === true, blockStart: imp.blockStart, blockEnd: imp.blockEnd })
@@ -483,15 +515,27 @@ function pruneNamedImportLine(lineText, unusedNames) {
 
 function applyRemovals(newLines, removals) {
   let whole = 0, partial = 0
+  const deleted = new Set()
   for (const r of removals) {
     if (r.type === 'block') {
-      for (let k = r.startIdx; k <= r.endIdx && k < newLines.length; k++) newLines[k] = ''
+      for (let k = r.startIdx; k <= r.endIdx && k < newLines.length; k++) deleted.add(k)
       whole++
       continue
     }
     if (r.lineIdx < 0 || r.lineIdx >= newLines.length) continue
     if (r.type === 'partial') { newLines[r.lineIdx] = r.newLine; partial++ }
-    else { newLines[r.lineIdx] = ''; whole++ }
+    else { deleted.add(r.lineIdx); whole++ }
+  }
+  // Tier3：整行删除真删行（旧实现置空行，盘上多一行空行）
+  if (deleted.size) {
+    const kept = newLines.filter((_, i) => !deleted.has(i))
+    // 0.7.2 复验 P3：删掉文件顶部 imports（deleted 含第 0 行）后，开头空行没有留存意义——一并收拢，
+    // 否则文件以 \n\n 开头。非顶部删除不动行头空行（可能是原有排版）。
+    if (deleted.has(0)) {
+      while (kept.length && kept[0].trim() === '') kept.shift()
+    }
+    newLines.length = 0
+    newLines.push(...kept)
   }
   return { whole, partial }
 }

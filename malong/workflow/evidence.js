@@ -21,15 +21,73 @@ function hashFile(workspaceDir, rel, cache) {
   }
 }
 
-// 由「成功写操作」推导证据依赖的文件清单（patch→file；batch→files[]；maintain→files[]）
+// 由「成功写操作」推导证据依赖的文件清单。
+// B04 审查修复：写操作类型必须单一来源——complete/cancel 的 hasWrite 与证据依赖
+// 曾各自维护一份名单，维护/工作树/委派写入会被误判为只读（normal + not_applicable）。
+export const WRITE_OP_KINDS = new Set(['patch', 'batch', 'maintain', 'worktree', 'edit', 'write', 'txn_commit', 'txn_assemble'])
+export function isWriteOperation(o) {
+  if (!o || typeof o !== 'object') return false
+  // 0.7.4 复验 P3-2：委派显式声明没真写（written===false 落账 no_write）不算写操作——
+  // 不进 written_files、不触发测试覆盖义务、不算 writeScopeUnknown（范围为空是声明过的事实，不是未知）。
+  if (o.no_write === true) return false
+  // invoke_capability 的写入面由 capability-catalog 的 effects 决定；只有 workspace_write 才算写。
+  if (o.kind === 'invoke') return Array.isArray(o.effects) && o.effects.includes('workspace_write')
+  return WRITE_OP_KINDS.has(o.kind)
+}
 export function writeFilesOf(task) {
   const out = []
   for (const o of (task?.operations || [])) {
-    if (o.state !== 'succeeded') continue
-    if (o.kind === 'batch' || o.kind === 'maintain') for (const f of (o.files || [])) out.push(f)
-    else if (o.kind === 'patch' && o.file) out.push(o.file)
+    if (o.state !== 'succeeded' || !isWriteOperation(o)) continue
+    for (const f of (Array.isArray(o.files) ? o.files : [])) out.push(f)
+    if (typeof o.file === 'string' && o.file) out.push(o.file)
   }
   return [...new Set(out)]
+}
+// 写操作存在但文件范围未知（例如 invoke_capability 只记录 effects）：不能把空范围当已覆盖。
+export function writeScopeUnknown(task) {
+  return (task?.operations || []).some(o =>
+    o.state === 'succeeded' && isWriteOperation(o) && writeFilesOf({ operations: [o] }).length === 0)
+}
+
+// 写文件路径归一化（invoke 记录与历史回溯共用）：只接受工作区相对路径，绝对/穿越/空一律丢弃
+// （diff 头的 a/、b/ 前缀由调用方在提取时剥掉，这里不剥——合法相对目录名可以就叫 a）
+export function normalizeWrittenFilePath(p) {
+  if (typeof p !== 'string') return null
+  const v = p.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!v || v === 'dev/null' || v.startsWith('/') || /^[a-zA-Z]:\//.test(v)) return null
+  if (v.split('/').includes('..')) return null
+  return v
+}
+
+// 历史回溯（0.7.2 复验 P1）：修复前落账的 invoke 操作只有 result_excerpt（前 500 字符的
+// 结果 JSON），没有 files——writeScopeUnknown 对这类操作恒真，任务永远无法 validated。
+// excerpt 里还能看见的 "file":"…" 与 diff 头 --- a/、+++ b/ 可以确定性抽回真实文件表；
+// 抽不到就保持 unknown（绝不猜测补齐），由上层文案单独说明。
+export function extractWrittenFilesFromExcerpt(excerpt) {
+  if (typeof excerpt !== 'string' || !excerpt) return []
+  const out = []
+  const push = (p) => {
+    const f = normalizeWrittenFilePath(p)
+    if (f && !out.includes(f)) out.push(f)
+  }
+  for (const m of excerpt.matchAll(/"file"\s*:\s*"([^"]{1,300})"/g)) push(m[1])
+  for (const m of excerpt.matchAll(/--- a\/([^\s\\"]{1,300})/g)) push(m[1])
+  for (const m of excerpt.matchAll(/\+\+\+ b\/([^\s\\"]{1,300})/g)) push(m[1])
+  return out.slice(0, 500)
+}
+
+// 对任务副本做回溯修复：返回 { repaired: [operation_id…], task: 修复后视图 }，不改入参。
+// 落盘由调用方在自己的 CAS 事务里把 repaired 的 files 写回对应操作（同一判据、同一时刻）。
+export function repairInvokeWriteScopes(task) {
+  const ops = (task?.operations || []).map(o => ({ ...(o || {}) }))
+  const repaired = []
+  for (const o of ops) {
+    if (o.kind !== 'invoke' || o.state !== 'succeeded' || !isWriteOperation(o)) continue
+    if (writeFilesOf({ operations: [o] }).length > 0) continue
+    const files = extractWrittenFilesFromExcerpt(o.result_excerpt)
+    if (files.length) { o.files = files; repaired.push(o.operation_id) }
+  }
+  return { repaired, task: { ...(task || {}), operations: ops } }
 }
 
 // dogfood-050 P3：依赖上限护栏——超长任务不再把全量哈希重复到每条证据（防止状态膨胀）；

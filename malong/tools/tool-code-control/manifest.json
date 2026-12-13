@@ -3,17 +3,18 @@
   "version": "0.1.0",
   "interface": "graph",
   "requires_state": true,
-  "description": "Manage task lifecycle: cancel a running task, resume a dropped one (returns a self-contained brief), reopen a finished one, check a background job.",
+  "description": "Task lifecycle: complete/cancel/resume/reopen/switch/expand/job.",
   "inputSchema": {
     "type": "object",
     "properties": {
       "workspace_dir": { "type": "string", "description": "Project root (abs)." },
       "task_id": { "type": "string", "description": "Task id." },
-      "action": { "type": "string", "enum": ["status", "resume", "cancel", "reopen", "switch_route", "expand", "job", "cancel_job"], "description": "Action." },
+      "action": { "type": "string", "enum": ["status", "resume", "complete", "cancel", "reopen", "switch_route", "expand", "job", "cancel_job"], "description": "Action." },
       "ref": { "type": "string", "description": "expand: id or candidates." },
       "route": { "type": "string", "enum": ["understand", "change", "diagnose", "review", "maintain", "document", "isolate", "system"], "description": "switch_route." },
       "goal": { "type": "string", "description": "switch_route goal." },
-      "reason": { "type": "string", "description": "cancel/reopen: why." },
+      "reason": { "type": "string", "description": "complete/cancel/reopen: why." },
+      "closure_mode": { "type": "string", "enum": ["normal", "incomplete"], "description": "normal|incomplete." },
       "job_id": { "type": "string", "description": "job/cancel_job id." },
       "wait_ms": { "type": "integer", "description": "cancel_job: ms (5000)." },
       "expected_state_revision": { "type": "integer", "description": "Guard." }

@@ -115,6 +115,14 @@ assert(rnbA.error === 'VERSION_CONFLICT' && rnbA.conflict_type === 'NO_BASE', `�
 // 而且 handler 层会把文案里的该工具名全局改成 code_read，写进去反而变成相反结论。
 assert(/read_ref/.test(rnbA.message || '') && /prior read/.test(rnbA.message || ''), `NO_BASE 文案说清该补什么（得 ${rnbA.message}）`)
 assert(!/does not establish a file base/.test(rnbA.message || ''), `NO_BASE 文案不得再声称符号读建不了基准（得 ${rnbA.message}）`)
+// 复验 P3#7：带 request_id 时 pv 预览先行不得把 AMBIGUOUS 顶在 NO_BASE 前面——无 base 的 apply 先按 NO_BASE 拒
+{
+  const DUPF = 'src/dup.txt'
+  writeFileSync(join(WS, DUPF), 'dup\ndup\n')
+  const rDup = await patch.handle({ workspace_dir: WS, task_id: 'task_nb', locator: { file_path: DUPF }, edit_mode: 'patch', patch: { old_string: 'dup', new_string: 'DUP' }, dry_run: false, request_id: 'req_nb_amb' }, ctx)
+  assert(rDup.error === 'VERSION_CONFLICT' && rDup.conflict_type === 'NO_BASE', `复验：locator+request_id 无 base → NO_BASE 不是 AMBIGUOUS（得 ${rDup.error}/${rDup.conflict_type}）`)
+  assert(rDup.next_action?.tool === 'code_read', `复验：NO_BASE 带可执行 code_read next_action（得 ${rDup.next_action?.tool}）`)
+}
 assert(rnbA.next_action?.args?.workspace_dir === WS && rnbA.next_action?.args?.task_id === 'task_nb' && rnbA.next_action?.args?.locator?.file_path === F, `NO_BASE next_action 全参可执行（得 ${JSON.stringify(rnbA.next_action)}）`)
 
 // ── WP08R-3 A3：批量劝导（同 task 同文件第 2 次弱 / 第 3 次起强；预览也带）──

@@ -12,7 +12,7 @@
 | `observation.result_kind` | `partial`（写/检查未验证）→ `validated`（检查通过且有 patch） | `skipped` 不算通过 |
 | `observation.evidence[]` | 检查证据（kind/result/source/provenance/rule_version/depends_on/actual） | `actual` 含 `stdout_tail/stderr_tail`（尾 600 字符）可排障 |
 | `error` / `code` / `message` / `suggestion` | 错误响应恒为 `{ok:false, error:<code>, code, message, suggestion?}` | 常见码：`INVALID_INPUT` `NO_MATCH` `VERSION_CONFLICT` `BATCH_LOCK_BUSY` `TXN_NOT_FOUND` `FILE_EXISTS` `VALIDATION_FAILED` `workspace_mismatch` `workspace_not_indexed` `service_unavailable` `no_commits` `readonly_mode` |
-| `allowed_actions` | **推荐**下一步，不是权限表（ADR-004） | 活跃任务上仍可调 code_patch/code_check/… |
+| `recommended_actions` | **推荐**下一步，不是权限表（ADR-004） | `allowed_actions` 是旧名兼容别名；活跃任务上仍可调 code_patch/code_check/… |
 | `task.lifecycle` | 任务生命期（`active`/`cancelled`） | 写响应透出真实值；cancelled 拒绝新写（见 §三一） |
 | `next_action` | 结构化下一步 `{tool, args, note?, template?, required_args?, awaiting_decision?, progress?}` | `template:true` 表示需补齐 `required_args` 才能直接调用；其余 args 取出即可调用；`awaiting_decision:true` = 完成/有发现，交还使用者决定（13-C）；`progress:"waiting"` = 在途（live job / prepared·running·indeterminate op），先等待或核对，勿重复启动（14-A AC31）；**14-B AC03：`next_action:null` + `progress:"done"` + `mechanical_requirements_met:true` + `goal_judgment:"host_required"` = 工具侧机械要求已满足（仅工具侧完成声明，业务目标交宿主判断；review 路线保留 awaiting_decision）** |
 | `next_step` / `warning` / `limitations` | 指路 / 非阻断警告 / 声明局限 | — |
@@ -64,11 +64,14 @@
 
 闭环：`code_task`（resolve 候选+影响面）→ `code_read`（拿 read_ref/版本）→ `code_patch|code_batch|code_maintain`（写，带 operation+证据）→ `code_check`（run=true/async=true 落证据）→ `code_control`（status/resume/expand/reopen/job/cancel_job）。
 
+- `code_status` 省略 `task_id` 时是分页列表：`limit`（1..100，默认 20）/`offset`（0 起），返回 `tasks_total` / `tasks_shown` / `tasks_has_more` / `tasks_next_offset`；`tasks_truncated` 仍表示还有更多，不再只能看「latest 20」。列表项带 `lifecycle`/`created` 供分诊；翻页与 offset 越界都有可直接执行的 `next_action`（越界指回 offset=0 或末页）。
+- `health(action="check")` 默认 compact：PASS 只列 name/status，非 PASS 保留 detail，`parser_identity` 同步收成计数摘要（无漂移时；有漂移保留全量定位）；需要完整诊断时显式传 `detail="full"`（或 `full:true`）。
+
 - **路由三态（C 档，2026-10-30）**：`task.route_source` ∈ `explicit`（调用方指定）/ `inferred`（命中关键词，附 `task.route_evidence` 原文）/ `default`（一个词都没命中，兜底 `understand`）。`inferred` 与 `default` 都会在 `observation.route_note` 说明来源；`default` 额外列出可选 route 取值与 `switch_route` 纠正路径。**路由是关键词词典，不是意图理解**：中文/非 ASCII 目标换个说法就命中不上（实测词面重合 3/3、换个说法 0/3），所以路由结果一律标注来源，不得当作「工具读懂了」。`route=review` 决定 audit 完成契约是否生效——判错会影响闭环，请按 `route_note` 纠正。
 
 
 - `result_kind`：写后 `partial`；检查通过且有 patch → `validated`。
-- `result_stale` + `stale_reason`（13-B）：统一走 `workflow/evidence.effectiveState`（code_status / code_control / next_action 同一口径）；reason ∈ `goal_change`（switch_route 后 goal_revision 漂移）> `file_change`（依赖文件/最后写哈希变化）> `pending_work`（indeterminate 后台结果）；**同类证据取最新**——旧 failed 不压新 passed（R1）；**14-B AC18：同 kind 按 scope 取代——同 scope 后继取代、异 scope 独立（后查文件不吞先查文件的范围证明）**；stale validated 的 `next_action` 按 route 给 `code_check`/`code_audit`，不再指向完成复核。
+- `task_evidence_stale` + `stale_reason`（13-B）：统一走 `workflow/evidence.effectiveState`（code_read / code_status / code_control / next_action 同一口径）；`code_read` 用 `task_evidence_stale` 明说这是「任务证据链 vs 当前文件」，不是本次读取内容旧；`code_status`/`code_control` 同时给出 `result_stale`（旧名）与 `task_evidence_stale`（同值别名），且三者均带 `stale_evidence[]`（code_read 仅 stale 时）列出失效证据 id；reason ∈ `goal_change`（switch_route 后 goal_revision 漂移）> `file_change`（依赖文件/最后写哈希变化）> `pending_work`（indeterminate 后台结果）；**同类证据取最新**——旧 failed 不压新 passed（R1）；**14-B AC18：同 kind 按 scope 取代——同 scope 后继取代、异 scope 独立（后查文件不吞先查文件的范围证明）**；stale validated 的 `next_action` 按 route 给 `code_check`/`code_audit`，不再指向完成复核。
 - `validated` 完成交还（13-B/C；14-B AC03 收口）：`route=review` 的完成态由 audit 驱动——仅测试通过且无 audit 证据时 next_action 仍指 `code_audit`。**14-A AC30：audit 证据绑定 goal_revision + 依赖适用性——旧目标/文件漂移/未运行（skipped）不算完成审查，重跑 `code_audit` 并说明不适原因。** **14-B AC03：非 review 路线机械要求满足（validated 且未陈旧、无在途 job/op）→ `next_action:null` + `progress:"done"` + `mechanical_requirements_met:true` + `goal_judgment:"host_required"`（仅工具侧完成；五出口同源 completionProjection）；review 路线保留 awaiting_decision（findings 交还）。**
 - 撤销/恢复：写链 journal 24h；崩溃窗口 W1/W3 自动对账（全 intended 收口 / 全 pre 重放 / 混合 → `indeterminate`，绝不谎报 committed）。
 - 长检查：`code_check(async:true)` 返回 job_id，后台完成落证据；`code_control(action="job"|"cancel_job")`。
@@ -76,10 +79,10 @@
 
 ### 3.1 取消与恢复（LH-001）
 
-- `code_control(action="cancel")` 后任务为**终态**：5 个写入口（`code_patch`/`code_batch`/`code_check`/`code_maintain`/`code_worktree`）对 cancelled 任务一律拒绝（`task_cancelled`）——preview/plan/status 也不例外；文件/HEAD/生命周期零变化。
+- `code_control(action="cancel")` 后任务为**终态**：5 个写入口（`code_patch`/`code_batch`/`code_check`/`code_maintain`/`code_worktree`）对 cancelled 任务一律拒绝（`task_cancelled`）——preview/plan/status 也不例外；文件/HEAD/生命周期零变化。`completed` 等终态任务的 `code_patch`/`code_batch` 只读预览（dry_run）放行且不落盘、不记操作（回执 `terminal_preview:true`、`next_action:null`），落盘仍拒绝（`task_terminal`）。
 - **已完成操作的无副作用复核**是唯一例外：同 `request_id`+同载荷重放 succeeded 写操作仍返回 dedup 结果（不写盘）；`code_read` 可读但**不落材料、不翻转 node、不发 `read_ref`**（响应 `warning=task_cancelled_read_not_recorded`）。
 - 显式恢复：`code_control(action="reopen")`——仅 cancelled 可调（否则 `not_cancelled`）；在途操作/活 job 拒绝（`reopened:false` + `blocked_by`）；node 恢复为 cancel 前值（事件记录 `reopened:true`）。**写入绝不隐式恢复**；cancel 与 reopen 都通过 CAS 发 lifecycle 事件。
-- `cancel`/`reopen` 的 `allowed_actions`、resume 的 `next_step`、`code_read` 的 `next_action`（cancelled 时）均指向 reopen 出口。
+- `cancel`/`reopen` 的 `recommended_actions`（旧别名 `allowed_actions`）、resume 的 `next_step`、`code_read` 的 `next_action`（cancelled 时）均指向 reopen 出口。
 
 ### 3.2 budget 生效值（LH-011）
 

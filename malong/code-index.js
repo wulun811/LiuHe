@@ -2,7 +2,8 @@
 // 多语言 Rust 解析服务，SQLite 存储符号/引用/依赖
 // 详见：通天计划 §六 码龙
 
-import { createDb } from './db-adapter.js'
+import { createDb, getBackendName } from './db-adapter.js'
+import { clearSqliteProfileMarker, dbErrCode, describeDbFailure, doctorCommand, moveDbCompanionsAside, probeDirWritable, profileMarkerPath, readSqliteProfileMarker, wsHashFromDir, writeSqliteProfileMarker } from './index-db-diagnostics.js'
 import { join, relative, extname, resolve, dirname, sep } from 'node:path'
 import { readFileSync, writeFileSync, existsSync, unlinkSync, renameSync, watch, chmodSync, statSync, mkdirSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -349,28 +350,42 @@ function _calcComplexity(sym) {
   }
 }
 
-async function initDb(dir) {
-  const dbPath = join(dir, 'code-index.db')
-  const db = await openHealthy(dbPath)
-  if (!db || db.error) {
-    // R10：openHealthy 失败（BUSY/损坏重建失败）→ 显式抛错，上层报错而非静默继续
-    // 审核补：带 code——mcp-server 透出 service_unavailable（-32001）而非笼统 -32603
-    const err = new Error(`DB unavailable (${db?.error || 'unknown'}): ${db?.message || 'open failed'}`)
-    err.code = 'service_unavailable'
-    throw err
-  }
-  db.pragma('journal_mode=WAL')
-  db.pragma('synchronous=NORMAL')
-  db.pragma('busy_timeout=' + dbBusyTimeoutMs())
+// ── 索引库故障诊断（2026-11-30 下游工单：Windows 恒定 "disk I/O error"）──
+// 阶段/路径/扩展码/伴生文件/目录可写性的统一描述在 index-db-diagnostics.js（doctor 脚本共用同一份），
+// 这里只留「这个错误属于哪一类」的判定：判错一次就会把健康库当损坏 rename。
+function _isCorruptionError(e) {
+  const code = String((e && e.code) || '')
+  if (code === 'SQLITE_CORRUPT' || code === 'SQLITE_NOTADB' || code === 'SQLITE_FORMAT') return true
+  return /not a database|database disk image is malformed|malformed database|integrity_check failed/i.test(String((e && e.message) || ''))
+}
+function _isIoError(e) {
+  const code = String((e && e.code) || '')
+  if (code.indexOf('SQLITE_IOERR') === 0 || code === 'SQLITE_PERM' || code === 'SQLITE_CANTOPEN') return true
+  if (code === 'SQLITE_READONLY' || code.indexOf('SQLITE_READONLY_') === 0) return true
+  return /disk I\/O error|unable to open database file|access is denied|readonly database/i.test(String((e && e.message) || ''))
+}
+
+const SQLITE_PROFILES = {
+  wal: { journal: 'WAL', sync: 'NORMAL', mmap: 67108864, temp: 'FILE' },
+  // 兼容档（2026-11-30）：WAL/mmap/文件临时表在个别 Windows 环境（杀软、受限卷、网络盘）会抛
+  // SQLITE_IOERR；退到回滚日志 + 不 mmap + 内存临时表——并发写串行化、大排序吃内存，但索引能建起来。
+  compat: { journal: 'DELETE', sync: 'FULL', mmap: 0, temp: 'MEMORY' },
+}
+function _applyPragmas(db, profile, skipJournal = false, busyMs = 0) {
+  db.pragma('busy_timeout=' + (Number(busyMs) > 0 ? Number(busyMs) : dbBusyTimeoutMs()))
+  if (!skipJournal) db.pragma('journal_mode=' + profile.journal)
+  db.pragma('synchronous=' + profile.sync)
   db.pragma('cache_size=-16384')
-  db.pragma('mmap_size=67108864')
-  db.pragma('temp_store=FILE')
+  db.pragma('mmap_size=' + profile.mmap)
+  db.pragma('temp_store=' + profile.temp)
   // r54(P0-5): 外键默认每连接 OFF——SCHEMA 声明的 ON DELETE CASCADE/SET NULL 从未生效，
   // 单文件重抽 DELETE symbols 后跨文件 refs.target_symbol_id 永久悬空 → impact 静默漏报。
   db.pragma('foreign_keys=ON')
+}
+function _runSchema(db) {
   db.exec(SCHEMA)
-  try { db.exec('ALTER TABLE refs ADD COLUMN line INTEGER DEFAULT 0') } catch (e) { if (!e.message?.includes('duplicate column')) console.error('[code-index] migration error:', e.message) }
-  try { db.exec("ALTER TABLE refs ADD COLUMN call_expr TEXT DEFAULT ''") } catch (e) { if (!e.message?.includes('duplicate column')) console.error('[code-index] migration error:', e.message) }
+  try { db.exec('ALTER TABLE refs ADD COLUMN line INTEGER DEFAULT 0') } catch (e) { if (!String((e && e.message) || '').includes('duplicate column')) console.error('[code-index] migration error:', e.message) }
+  try { db.exec("ALTER TABLE refs ADD COLUMN call_expr TEXT DEFAULT ''") } catch (e) { if (!String((e && e.message) || '').includes('duplicate column')) console.error('[code-index] migration error:', e.message) }
   // 原语化 P1：版本锚点列（附录 C/E；parent_id/signature 已在 SCHEMA 建表）
   for (const [table, col] of [
     ['files', "content_hash TEXT DEFAULT ''"],
@@ -379,9 +394,114 @@ async function initDb(dir) {
     ['symbols', "body_hash TEXT DEFAULT ''"],
     ['symbols', "signature_hash TEXT DEFAULT ''"],
   ]) {
-    try { db.exec(`ALTER TABLE ${table} ADD COLUMN ${col}`) } catch (e) { if (!e.message?.includes('duplicate column')) console.error('[code-index] migration error:', e.message) }
+    try { db.exec(`ALTER TABLE ${table} ADD COLUMN ${col}`) } catch (e) { if (!String((e && e.message) || '').includes('duplicate column')) console.error('[code-index] migration error:', e.message) }
   }
   try { db.exec('CREATE INDEX IF NOT EXISTS idx_sym_stable ON symbols(stable_id)') } catch (e) { console.error('[code-index] migration error:', e.message) }
+}
+
+// 切 journal 模式。SQLite 对模式切换不走 busy handler：别的会话连着时 DELETE↔WAL 直接 SQLITE_BUSY
+//（本机实测 1ms 抛错，连 busy_timeout 都不等）。WAL 这边短暂重试几次——并发读事务通常只持续几毫秒。
+async function _switchJournal(db, mode, attempts = 3) {
+  for (let i = 0; ; i++) {
+    try {
+      return String(db.pragma('journal_mode=' + mode, { simple: true }) || '').toLowerCase()
+    } catch (e) {
+      if (!isBusyError(e) || i >= attempts - 1) throw e
+      await new Promise((r) => setTimeout(r, 150))
+    }
+  }
+}
+
+// 兼容档：回滚日志 + 不 mmap + 内存临时表。journal_mode=DELETE 切不动（别的会话连着 → SQLITE_BUSY）
+// 不算失败：库留在 WAL，其余「安全」pragma 照常生效，等下次独占时再切。
+async function _applyCompat(db, dbPath, busyMs = 0) {
+  _applyPragmas(db, SQLITE_PROFILES.compat, true, busyMs)
+  if (getBackendName() !== 'better-sqlite3') return
+  const cur = String(db.pragma('journal_mode', { simple: true }) || '').toLowerCase()
+  if (cur === 'delete') return
+  try {
+    const mode = await _switchJournal(db, 'DELETE', 1)
+    if (mode !== 'delete') console.error('[code-index] compat profile: journal_mode stayed "' + mode + '" on ' + dbPath)
+  } catch (e) {
+    if (!isBusyError(e)) throw e
+    console.error('[code-index] compat profile: journal_mode=DELETE refused (SQLITE_BUSY — another session has this DB open); keeping ' + cur + ' and applying mmap=0/temp=MEMORY')
+  }
+}
+
+async function initDb(dir, opts = {}) {
+  const dbPath = join(dir, 'code-index.db')
+  const busyMs = Number(opts.busyMs) > 0 ? Number(opts.busyMs) : dbBusyTimeoutMs()
+  // 先确认目录可写：目录/ACL/磁盘问题在 SQLite 里只剩一句 "disk I/O error"，这里能直接说清
+  const dirProbe = probeDirWritable(dir)
+  if (!dirProbe.ok) {
+    const e = new Error('index dir not writable: ' + dirProbe.error)
+    e.code = 'EWRITEPROBE'
+    throw new Error('Index DB unavailable: ' + describeDbFailure('preflight', dbPath, e, { dir_probe: dirProbe }))
+  }
+  const db = await openHealthy(dbPath, { busyMs, busyRetries: opts.busyRetries })
+  if (!db || db.error) {
+    // R10：openHealthy 失败（BUSY/IOERR/损坏重建失败）→ 显式抛错，上层报错而非静默继续
+    // 审核补：带 code——mcp-server 透出 service_unavailable（-32001）而非笼统 -32603
+    const err = new Error('DB unavailable (' + (db && db.error ? db.error : 'unknown') + '): ' + (db && db.message ? db.message : 'open failed')
+      + (db && db.error === 'BUSY' ? ' — another malong session is using this index DB right now; retry shortly or close it' : ''))
+    err.code = db && db.error === 'BUSY' ? 'SQLITE_BUSY' : 'service_unavailable'
+    throw err
+  }
+  const forcedProfile = String(process.env.MALONG_INDEX_SQLITE_PROFILE || 'auto').toLowerCase()
+  // 想用哪一档：显式 compat → compat；有兼容标记且没显式要 wal → compat（不再试 WAL）；其余 → wal。
+  // journal 模式是库文件的持久属性：WAL 档曾失败过的库必须记住（marker），否则下个会话会重演
+  // 「试 WAL 失败 → 退兼容时又撞上别的会话的独占锁 → 这个工作区在 WAL 有问题的主机上打不开」。
+  const marker = readSqliteProfileMarker(dbPath)
+  const wantCompat = forcedProfile === 'compat' || (!!marker && forcedProfile !== 'wal')
+  let profile = wantCompat ? 'compat' : 'wal'
+  try {
+    if (profile === 'wal') {
+      _applyPragmas(db, SQLITE_PROFILES.wal, true, busyMs)
+      let mode = 'wal'
+      if (getBackendName() === 'better-sqlite3') {
+        mode = await _switchJournal(db, 'WAL')
+        // SQLite 在 WAL 不可用的卷上可能不报错、只把 journal_mode 留在原值——必须验后置条件
+        if (mode !== 'wal') {
+          const e = new Error('journal_mode stayed "' + mode + '" (WAL unsupported on this volume)')
+          e.code = 'SQLITE_IOERR_WAL'
+          throw e
+        }
+      }
+      // 测试旋钮：模拟「WAL 切换成功、随后的写失败」（杀软/受限卷的真实形态），驱动自动降级路径
+      if (process.env.MALONG_TEST_DB_WAL_FAIL === '1') {
+        const e = new Error('injected WAL profile failure (MALONG_TEST_DB_WAL_FAIL)')
+        e.code = 'SQLITE_IOERR_WRITE'
+        throw e
+      }
+      _runSchema(db)
+      if (marker) clearSqliteProfileMarker(dbPath) // 显式 wal 成功：撤销兼容标记
+    } else {
+      await _applyCompat(db, dbPath, busyMs)
+      _runSchema(db)
+    }
+  } catch (e) {
+    if (profile === 'compat' || !_isIoError(e)) {
+      try { db.close() } catch {}
+      const err = new Error('Index DB unavailable: ' + describeDbFailure('configure', dbPath, e, isBusyError(e)
+        ? { hint: 'another malong session is using this index DB right now; retry shortly or close it' }
+        : {}))
+      err.code = isBusyError(e) ? 'SQLITE_BUSY' : 'service_unavailable'
+      throw err
+    }
+    console.error('[code-index] WAL profile failed on ' + dbPath + ' (' + dbErrCode(e) + ' ' + String(e && e.message) + ') — falling back to compat profile (journal=DELETE, mmap=0, temp=MEMORY), marker: ' + profileMarkerPath(dbPath))
+    try {
+      await _applyCompat(db, dbPath)
+      _runSchema(db)
+      writeSqliteProfileMarker(dbPath, 'compat')
+      profile = 'compat'
+    } catch (e2) {
+      try { db.close() } catch {}
+      throw new Error('Index DB unavailable: ' + describeDbFailure('configure(compat fallback)', dbPath, e2, { first_error: dbErrCode(e) + ' ' + String(e && e.message) }))
+    }
+  }
+  if (profile === 'compat') {
+    try { db.__malongProfile = 'compat' } catch {}
+  }
   return db
 }
 
@@ -402,12 +522,49 @@ const dbBusyRetries = () => {
   const n = Number(v)
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 2
 }
+// 2026-11-30 下游工单：Windows 的 SQLITE_IOERR 常见瞬时来源是杀软/备份进程的共享冲突——
+// 先重试再判死，默认 2 次（+首次共 3 次）。测试可用 env 把等待压到 0。
+const dbIoRetries = () => {
+  const v = process.env.MALONG_TEST_DB_IO_RETRIES
+  if (v === undefined) return 2
+  const n = Number(v)
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 2
+}
+const dbIoBackoffMs = () => {
+  const v = Number(process.env.MALONG_TEST_DB_IO_BACKOFF_MS)
+  return Number.isFinite(v) && v >= 0 ? v : 300
+}
+
+// 跨会话首开库/首建库的「缓冲垫」（2026-12-01 自查）：另一个会话正在写同一索引库时，SQLite 只给
+// SQLITE_BUSY。每轮用较短的 busy_timeout（1.2s 而不是 5s）+ 短退避：常见的并发写批次（reindex 每批
+// 几十~几百 ms）会被吸收，不必一上来就等 5s；最后一轮给足 3s，保证对「一次长写」的容忍度不比旧的单次
+// 5s 差（累计 ~5.4s）。仍不行则抛结构化错误（stage + 尝试次数 + 「另一个会话在写」+ 建议），
+// 而不是原始的 database is locked。
+const DB_INIT_BUSY_PLAN = [1200, 1200, 3000]
+const DB_INIT_BACKOFF_MS = 200
+async function _withBusyRetry(label, fn) {
+  let last = null
+  for (let i = 0; i < DB_INIT_BUSY_PLAN.length; i++) {
+    try { return await fn(i, DB_INIT_BUSY_PLAN[i]) } catch (e) {
+      last = e
+      if (!isBusyError(e)) throw e
+      if (i < DB_INIT_BUSY_PLAN.length - 1) await new Promise((r) => setTimeout(r, DB_INIT_BACKOFF_MS))
+    }
+  }
+  const e = new Error('Index DB busy (' + label + '): gave up after ' + DB_INIT_BUSY_PLAN.length + ' attempts (busy timeouts ' + DB_INIT_BUSY_PLAN.join('/') + ' ms) — another malong session is writing this index DB (probably reindex); retry this call in a few seconds or close the other session. Last error: ' + (last && last.message ? last.message : String(last)))
+  e.code = 'SQLITE_BUSY'
+  e.stage = label
+  throw e
+}
 
 // r35：openHealthy 走 db-adapter（better-sqlite3 完整版 / sql.js 沙盒版）
-async function openHealthy(dbPath) {
+async function openHealthy(dbPath, opts = {}) {
+  const busyMs = Number(opts.busyMs) > 0 ? Number(opts.busyMs) : dbBusyTimeoutMs()
+  const busyRetries = Number.isInteger(opts.busyRetries) && opts.busyRetries >= 0 ? opts.busyRetries : dbBusyRetries()
   const attempt = async () => {
-    // 7：锁冲突≠损坏——busy_timeout 5s 让并发进程的写锁先等再判，SQLITE_BUSY 不删库
-    const db = await createDb(dbPath, { timeout: dbBusyTimeoutMs() })
+    // 7：锁冲突≠损坏——busy_timeout 让并发进程的写锁先等再判，SQLITE_BUSY 不删库
+    // preserveJournalMode：开库只做完整性检查，journal 模式留给 initDb 统一决定（否则兼容档的库会被一次打开翻回 WAL）
+    const db = await createDb(dbPath, { timeout: busyMs, preserveJournalMode: true })
     try {
       const r = db.pragma('integrity_check')
       const ok = Array.isArray(r) && r.length === 1 && r[0]?.integrity_check === 'ok'
@@ -421,36 +578,74 @@ async function openHealthy(dbPath) {
     }
   }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  const ioRetries = dbIoRetries()
+  let last = null
+  let attempts = 0
+  for (let i = 0; i <= ioRetries; i++) {
+    attempts++
+    try {
+      return await attempt()
+    } catch (e) {
+      last = e
+      // R10：busy ≠ 损坏——SQLITE_BUSY 重试 2 次（间隔 500ms），仍失败显式报错，绝不删库
+      if (isBusyError(e)) {
+        let busy = e
+        for (let k = 0; k < busyRetries; k++) {
+          await sleep(500)
+          attempts++
+          try { return await attempt() } catch (e2) { busy = e2 }
+        }
+        if (isBusyError(busy)) {
+          return { db: null, error: 'BUSY', message: 'DB busy after retries: ' + busy.message }
+        }
+        last = busy
+      }
+      if (_isCorruptionError(last)) break
+      // 2026-11-30：IOERR 常见瞬时来源是 Windows 杀软/备份进程的共享冲突——先重试再判死
+      if (_isIoError(last) && i < ioRetries) { await sleep(dbIoBackoffMs() * (i + 1)); continue }
+      break
+    }
+  }
+  if (!_isCorruptionError(last)) {
+    return {
+      db: null,
+      error: _isIoError(last) ? 'IOERR' : 'OPEN',
+      message: describeDbFailure('open', dbPath, last, { attempts }),
+    }
+  }
+  // 真损坏才重建（0.6.3 及以前把任何非 BUSY 错误都当损坏 → 一次瞬时 IO 错误就 rename 健康库）。
+  // 伴生文件必须一起让位：只搬主库会在原地留下旧 -wal，新库配旧 WAL → 该工作区永久 IOERR。
+  const corruptPath = dbPath + '.corrupt-' + Date.now()
+  const mv = moveDbCompanionsAside(dbPath, corruptPath)
+  if (!mv.ok) {
+    return {
+      db: null,
+      error: 'REBUILD_BLOCKED',
+      message: describeDbFailure('move-aside', dbPath + mv.suffix, mv.error, {
+        hint: 'another malong session may still hold this DB; close other malong sessions and rerun, or run: ' + doctorCommand('<workspace_dir>', '--repair'),
+      }),
+    }
+  }
+  // 新库从零开始：上次的兼容档标记随旧库一起作废，下次仍先试 WAL
+  clearSqliteProfileMarker(dbPath)
+  console.error('[code-index] DB corrupt (' + dbErrCode(last) + ' ' + last.message + ') — moved to ' + corruptPath + '* and rebuilding')
+  let rebuilt
   try {
-    return await attempt()
+    rebuilt = await createDb(dbPath)
   } catch (e) {
-    // R10：busy ≠ 损坏——SQLITE_BUSY 重试 2 次（间隔 500ms），仍失败显式报错，绝不删库
-    if (isBusyError(e)) {
-      let last = e
-      for (let i = 0; i < dbBusyRetries(); i++) {
-        await sleep(500)
-        try { return await attempt() } catch (e2) { last = e2 }
-      }
-      if (isBusyError(last)) {
-        return { db: null, error: 'BUSY', message: `DB busy after retries: ${last.message}` }
-      }
-      e = last
-    }
-    // 真损坏：rename 到 .corrupt-<ts> 留取证，再重建（旧实现直接 unlink，无取证）
-    console.error(`[code-index] DB corrupt (${e.message}) — rebuilding: ${dbPath}`)
-    const corruptPath = `${dbPath}.corrupt-${Date.now()}`
-    for (const suffix of ['', '-wal', '-shm']) {
-      try { renameSync(dbPath + suffix, corruptPath + suffix) } catch {}
-    }
-    const rebuilt = await createDb(dbPath)
-    // R10：重建后必须验证——旧实现重建后不跑 integrity_check
+    return { db: null, error: 'REBUILD_FAILED', message: describeDbFailure('rebuild', dbPath, e, { moved_to: corruptPath }) }
+  }
+  try {
     const r = rebuilt.pragma('integrity_check')
     const ok = Array.isArray(r) && r.length === 1 && r[0]?.integrity_check === 'ok'
     if (!ok) {
       rebuilt.close()
-      return { db: null, error: 'CORRUPT', message: 'integrity_check failed after rebuild' }
+      return { db: null, error: 'CORRUPT', message: 'integrity_check failed after rebuild (' + describeDbFailure('verify', dbPath, new Error('integrity_check != ok'), { moved_to: corruptPath }) + ')' }
     }
     return rebuilt
+  } catch (e) {
+    try { rebuilt.close() } catch {}
+    return { db: null, error: 'REBUILD_FAILED', message: describeDbFailure('verify', dbPath, e, { moved_to: corruptPath }) }
   }
 }
 
@@ -473,6 +668,7 @@ class CodeIndex {
     this._outlineCacheMax = 100
     this._contextCacheMax = 50
     this._touchedWorkspaces = new Set() // r9(F10/H12)：本进程初始化过的 workspace hash 集合（GC protect）
+    this._lastIndexError = null // 2026-11-30：最近一次索引失败（blocking=false 也留证，供状态查询透出）
   }
 
   // T2（2026-10-05）：per-ws 句柄。_db 按「异步上下文绑定 ws → 当前 ws」解析到各自句柄，
@@ -536,16 +732,34 @@ class CodeIndex {
     const wsDir = this._core.getWorkspaceDir(workspaceDir)
     // T2：开新句柄不改动旧句柄——切换不再有关闭窗口/错库窗口（r55 的 null 窗与 T1 的查错库
     // 均结构性消除）；initDb 失败时旧句柄原样保留，不再有“永久损坏”态。
-    const newDb = await initDb(wsDir)
+    // 2026-12-01：跨会话首建库竞争。短 busy_timeout + 有限重试当缓冲垫——另一个会话的 reindex 批次
+    // （几十~几百 ms 的写事务）会被吸收；仍不行则抛带 stage/尝试次数的结构化错误（不是原始 database is locked）。
+    const prevWorkspace = this._currentWorkspace
+    const newDb = await _withBusyRetry('open', (i, busyMs) => initDb(wsDir, { busyMs, busyRetries: 0 }))
     this._handles.set(key, { db: newDb, refs: 0, lastUsed: Date.now() })
+    // reconcile 用 this._db（按上下文/当前 ws 解析）→ 必须先指向新 ws
     this._currentWorkspace = workspaceDir
+    try {
+      await _withBusyRetry('reconcile', (i, busyMs) => {
+        // 每轮按计划设 busy_timeout（1.2s/1.2s/3s）
+        try { newDb.pragma('busy_timeout = ' + busyMs) } catch {}
+        // 13#4：开库自检提取器版本戳，陈旧（含首次无戳的既有库）→ 全量标 dirty，下次 reindex 自动重抽
+        this._reconcileExtractorVersion()
+        this._reconcileResolveRules()
+      })
+    } catch (e) {
+      // 对账失败：不把半成品句柄留在表里（否则本进程再也不会重试），也不留下指向它的当前 ws
+      this._handles.delete(key)
+      try { newDb.close() } catch {}
+      this._currentWorkspace = prevWorkspace
+      throw e
+    } finally {
+      try { newDb.pragma('busy_timeout = ' + dbBusyTimeoutMs()) } catch {}
+    }
     // r9(F10/H12)：记录本进程初始化过的全部 workspace hash——启动 GC 只保护当前 ws 时，
     // 多会话共享 stateDir 的部署里 B 进程会把 A 进程刚打开（但 14 天无写入）的库删掉
-    const wsHash = wsDir.split('/').pop() || null
+    const wsHash = wsHashFromDir(wsDir)
     if (wsHash) this._touchedWorkspaces?.add(wsHash)
-    // 13#4：开库自检提取器版本戳，陈旧（含首次无戳的既有库）→ 全量标 dirty，下次 reindex 自动重抽
-    this._reconcileExtractorVersion()
-    this._reconcileResolveRules()
     // 写入 metadata
     const metadataPath = join(wsDir, 'metadata.json')
     const metadata = {
@@ -1587,7 +1801,7 @@ class CodeIndex {
       // r8(F11)：当前在用工作区的缓存 hash——health(cleanup) 用它保护不被 GC 误删
       getCurrentWorkspaceHash() {
         if (!self._currentWorkspace) return null
-        return core.getWorkspaceDir(self._currentWorkspace).split('/').pop() || null
+        return wsHashFromDir(core.getWorkspaceDir(self._currentWorkspace))
       },
 
       // r9(F10/H12)：本进程初始化过的全部 workspace hash（GC protect 列表）
@@ -1616,8 +1830,29 @@ class CodeIndex {
       async indexBatch(filePaths, repo, onProgress, opts) {
         // 第二轮审查修复（P1）：wrapper 必须透传第 4 参 opts——旧 3 参丢弃 {prune:false}，
         // 使 reindex 免确认/ensureIndexed 的截断清单仍走默认 prune:true 静默删尾部索引（H2 空心）
-        return self.indexBatch(filePaths, repo, onProgress, opts)
+        try {
+          const r = await self.indexBatch(filePaths, repo, onProgress, opts)
+          self._lastIndexError = null
+          return r
+        } catch (e) {
+          self.noteIndexError(e, repo)
+          throw e
+        }
       },
+
+      // 2026-11-30 下游工单：blocking=false 的 reindex 失败时旧实现只 log，`reindex()`（无参）
+      // 仍报上一次成功或 not_started——调用方看到的就是「started 但永不完成」。把失败留在服务上，
+      // 让状态查询能如实报 failed（含 workspace / 错误文本 / 时间）。
+      noteIndexError(e, workspaceDir = null) {
+        self._lastIndexError = {
+          workspace_dir: workspaceDir || self._currentWorkspace || null,
+          message: String(e && e.message ? e.message : e),
+          code: (e && e.code) || null,
+          at: new Date().toISOString(),
+        }
+      },
+      clearIndexError() { self._lastIndexError = null },
+      get lastIndexError() { return self._lastIndexError || null },
 
       // 13#5：force 重抽——全量标 dirty（供 reindex force=true 调用）
       markAllDirty() {
@@ -2463,6 +2698,8 @@ class CodeIndex {
     if (currentVer === 'unknown') return { changed: false, markedDirty: 0, skipped: 'binary_not_resolvable' }
     const stored = this._db.prepare('SELECT value FROM meta WHERE key = ?').get('extractor_version')?.value
     const changed = stored !== currentVer
+    // 2026-12-01 自查：版本戳没变就不写——旧实现每次开库都 upsert，多会话/长查询时白等 busy_timeout
+    if (!changed && stored !== undefined) return { changed: false, markedDirty: 0, stored, current: currentVer }
     let markedDirty = 0
     if (changed) {
       markedDirty = this._db.prepare("UPDATE files SET index_state = 'dirty', content_hash = ''").run().changes
@@ -2478,6 +2715,8 @@ class CodeIndex {
     if (!this._db) return { changed: false, markedDirty: 0, skipped: 'no_db' }
     const stored = this._db.prepare('SELECT value FROM meta WHERE key = ?').get('resolve_rules_version')?.value
     const changed = stored !== RESOLVE_RULES_VERSION
+    // 2026-12-01 自查：同上——没变就不写（旧实现每次 initWorkspace 都写一行，别的会话持读锁时最长等 5s 再报 database is locked）
+    if (!changed && stored !== undefined) return { changed: false, markedDirty: 0, stored, current: RESOLVE_RULES_VERSION }
     let markedDirty = 0
     if (changed) {
       markedDirty = this._db.prepare("UPDATE files SET index_state = 'dirty', content_hash = ''").run().changes

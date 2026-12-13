@@ -7,6 +7,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { gateReason } from './workflow/public-catalog.js'
 import { readonlyViolationForTool, readonlyError } from './workflow/readonly.js'
+import { normalizeErrorCode } from './tools/entry-shared.js'
 
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -215,7 +216,8 @@ class ToolRegistry {
     }
     const t0 = Date.now()
     let status = 'ok'
-    let errorCode = ''
+    // A01：成功调用不写 error_code（null/省略）；只有真实失败才分类。
+    let errorCode = null
     let result
     try {
       // LH-WO-005B: reject workspace/git/command effects before the handler can
@@ -228,6 +230,7 @@ class ToolRegistry {
         return result
       }
       result = await tool.handler(args, context)
+      normalizeErrorCode(result)
       // R13: ESM 模块缓存——handler 代码磁盘变化不会热加载；stat 检测到变化时贴 note（不自动重载，避免热加载事务风险）
       try {
         const hp = join(tool.dir, tool.manifest.handler)
@@ -243,11 +246,12 @@ class ToolRegistry {
       if (result?.error) { status = 'error'; errorCode = result.error_code || result.error || '' }
       // r8(F16)：write 系失败 shape 是 {success:false, error:{code}}——error 是对象，
       // 直接落 usage JSONL 的 error_code 字段会破坏遥测 schema（其余工具全是字符串）
-      if (typeof errorCode !== 'string' || errorCode === '' || errorCode === '[object Object]') {
+      if (status === 'error' && (typeof errorCode !== 'string' || errorCode === '' || errorCode === '[object Object]')) {
         errorCode = (typeof result?.error === 'object' && result?.error?.code)
           ? result.error.code
           : (typeof result?.error === 'string' ? result.error : 'unknown')
       }
+      if (status === 'ok') errorCode = null
       return result
     } catch (e) {
       status = 'crash'

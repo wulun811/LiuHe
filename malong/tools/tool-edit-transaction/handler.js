@@ -1,5 +1,5 @@
 import { TransactionStore } from './transaction-store.js'
-import { ErrorCodes, makeError, validateFilePath } from '../../error-codes.js'
+import { ErrorCodes, makeError, validateFilePath, protectedPathErrorExtra } from '../../error-codes.js'
 import { recoverTransactions } from '../../write-journal.js'
 import { serializeReceipt } from '../../workflow/receipt.js'
 import { join } from 'node:path'
@@ -34,7 +34,7 @@ async function handleImpl(args, context) {
   }
 
   const action = args?.action || ''
-  const store = new TransactionStore(workspaceDir, { langParser: context?.langParserService, safety: args?.safety })
+  const store = new TransactionStore(workspaceDir, { langParser: context?.langParserService, safety: args?.safety, allowProtectedPath: args?.allow_protected_path === true })
 
   // 审查修复（M1）：顶层兜底——唯一无 catch 的写路径，edits=[null] 等异常输入裸崩 MCP
   try {
@@ -100,9 +100,9 @@ async function handleImpl(args, context) {
         return makeError(ErrorCodes.INVALID_INPUT, 'content (string) is required when create=true', { suggestion: 'edit_transaction(action="edit", create=true, file="new.js", content="...")' })
       }
 
-      const pathCheck = validateFilePath(file)
+      const pathCheck = validateFilePath(file, undefined, { allowProtectedPath: args?.allow_protected_path === true })
       if (pathCheck.blocked) {
-        return makeError(ErrorCodes.PATH_BLOCKED, pathCheck.detail, { file, reason: pathCheck.reason })
+        return makeError(ErrorCodes.PATH_BLOCKED, pathCheck.detail, { file, ...protectedPathErrorExtra(pathCheck) })
       }
 
       // 13-A：dry-run——只读预览（不 ensureActive，避免 committed 续接产生写副作用）
@@ -138,6 +138,7 @@ async function handleImpl(args, context) {
         if (editResult.expected_hash) failRes.expected_hash = editResult.expected_hash
         if (editResult.actual_hash) failRes.actual_hash = editResult.actual_hash
         if (editResult.note) failRes.note = editResult.note
+        if (editResult.protected_segment) { failRes.protected_segment = editResult.protected_segment; failRes.confirmable = editResult.confirmable === true; if (editResult.confirm_required) failRes.confirm_required = true }
         failRes.suggestion = editResult.suggestion || 'Transaction preserved (other staged edits intact). Fix this edit and retry, or call action=rollback to discard all staged changes.'
         if (editResult.validation) failRes.validation = editResult.validation
         if (editResult.diagnostics) failRes.diagnostics = editResult.diagnostics
@@ -167,6 +168,7 @@ async function handleImpl(args, context) {
       // 12-D：非唯一 old_string 回执透传（store 侧已有，handler 白名单漏传 → 静默取首不可见）
       if (editResult.warning) res.warning = editResult.warning
       if (editResult.ambiguous_edits?.length) res.ambiguous_edits = editResult.ambiguous_edits
+      if (editResult.protected_segment) { res.protected_segment = editResult.protected_segment; res.protected_confirmed = editResult.protected_confirmed === true }
 
       const codeIndex = context?.codeIndexService
       if (codeIndex && edits.length > 0) {
@@ -249,7 +251,7 @@ async function handleImpl(args, context) {
         for (const { file, edits: fe } of workItems) {
           const p = await store.previewEdits(file, fe, { txnId: activeTxnId })
           previews.push(p.error_code
-            ? { file, status: 'error', error_code: p.error_code, message: p.message, failed_edits: p.failed_edits }
+            ? { file, status: 'error', error_code: p.error_code, message: p.message, failed_edits: p.failed_edits, ...(p.protected_segment ? { protected_segment: p.protected_segment, confirmable: p.confirmable === true, confirm_required: p.confirm_required === true } : {}) }
             : { file, status: 'preview', would_apply: p.would_apply, matches: p.matches, failed_edits: p.failed_edits, ambiguous_edits: p.ambiguous_edits, validation: p.validation, would_block: p.would_block })
         }
         return {
@@ -265,9 +267,9 @@ async function handleImpl(args, context) {
       let hasError = false
 
       for (const { file, edits: fe } of workItems) {
-        const pathCheck = validateFilePath(file)
+        const pathCheck = validateFilePath(file, undefined, { allowProtectedPath: args?.allow_protected_path === true })
         if (pathCheck.blocked) {
-          results.push({ file, status: 'error', error_code: ErrorCodes.PATH_BLOCKED, message: pathCheck.detail })
+          results.push({ file, status: 'error', error_code: ErrorCodes.PATH_BLOCKED, message: pathCheck.detail, ...protectedPathErrorExtra(pathCheck) })
           hasError = true
           if (atomic) break
           continue
@@ -304,6 +306,7 @@ async function handleImpl(args, context) {
           if (editResult.failed_edits?.length) r.failed_edits = editResult.failed_edits
           if (editResult.warning) r.warning = editResult.warning
           if (editResult.ambiguous_edits?.length) r.ambiguous_edits = editResult.ambiguous_edits
+          if (editResult.protected_segment) { r.protected_segment = editResult.protected_segment; r.protected_confirmed = editResult.protected_confirmed === true }
           results.push(r)
         }
       }
@@ -340,6 +343,7 @@ async function handleImpl(args, context) {
         written_to_disk: writtenCount > 0,
         write_reported: writtenCount > 0,
         readback_verified: false,
+        readback_status: 'not_attempted',
         files_written: writtenCount,
         state_commit: 'pending',
         atomicity: atomic ? 'compensating_best_effort' : 'per_file',
@@ -394,6 +398,11 @@ async function handleImpl(args, context) {
         // recent 仅保留最近 3 个 commit，超过即被清理——如实声明而非承诺可撤销）
         const fh = commitResult.file_hashes || {}
         const allReadbackVerified = Object.keys(fh).length > 0 && Object.values(fh).every(x => x && x.readback_verified === true)
+        // Q5：false 不能一律说成「没读」——commit 的 false 是「比较不一致」；没有 hash 才是 unknown。
+        const rbValues = Object.values(fh).map(x => x && x.readback_verified)
+        const readbackStatus = rbValues.length === 0 ? 'unknown'
+          : rbValues.every(v => v === true) ? 'passed'
+            : rbValues.some(v => v === false) ? 'failed' : 'unknown'
         commitResult.receipt = serializeReceipt({
           kind: 'txn_commit', operation_id: txnId, request_id: null,
           // G1-R2（专家§3）：hashes 三元组必须来自真实计算，不能全 null。
@@ -409,6 +418,7 @@ async function handleImpl(args, context) {
           // R3-CE17：committed 只表示「预期效果已在验证点确认」，不是「manifest 已终结」。
           // manifest 是否终结看 commitResult.manifest_state（committed_unverified 时为 'committed'）。
           committed: commitResult.status === 'committed',
+          readback_status: readbackStatus,
           ...(allReadbackVerified ? { readback: 'enforced', readback_verified: true } : {}),
           index_sync: indexPending.length ? { state: 'partial', pending: indexPending, note: 'run reindex to refresh' } : { state: codeIndexService ? 'synced' : 'not_reported' },
           recovery: {

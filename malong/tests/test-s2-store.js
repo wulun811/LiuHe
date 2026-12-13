@@ -70,6 +70,27 @@ writeFileSync(snapPath('task_a'), JSON.stringify({ ...cur3, revision: 2, last_ma
 const listed = store.listTasks(WS).find(t => t.task_id === 'task_a')
 assert(listed && listed.revision === 3 && listed.last_marker === undefined, `listTasks W1b 自愈（得 rev=${listed?.revision}, marker=${listed?.last_marker}）`)
 
+// ── 竞争快照：revision 相同但 event_count 落后 → getTask 重建（不能只信快照）──
+const beforeCompetition = store.getTask(WS, 'task_a')
+writeFileSync(snapPath('task_a'), JSON.stringify({ ...beforeCompetition, event_count: 1, last_marker: 'competition' }, null, 2))
+const competitive = store.getTask(WS, 'task_a')
+assert(competitive && competitive.last_marker === undefined && competitive.event_count === store.readEvents(WS, 'task_a').length, `竞争快照按 event_count 重建（得 marker=${competitive?.last_marker}, count=${competitive?.event_count}）`)
+
+// ── B03/B04：write_bases 随操作事件落盘，快照丢失后仍可恢复 ──
+const wbTask = { task_id: 'task_wb', revision: 1, route: 'change', lifecycle: 'active', node: 'edit', materials: [], operations: [], evidence: [], workspace_dir: WS }
+store.putTask(WS, wbTask, { type: 'task_created', task: wbTask })
+const wbOp = { operation_id: 'op_wb', kind: 'patch', state: 'succeeded', file: 'src/a.js' }
+const wbBase = { read_ref: 'wbase_1', origin: 'write', canonical_path: 'src/a.js', locator: { file_path: 'src/a.js' }, file_version: { hash: 'sha256:abc', size: 1 }, operation_id: 'op_wb' }
+const wbCas = store.updateTaskCas(WS, 'task_wb', 1, (t) => {
+  t.write_bases = [wbBase]
+  t.write_base_seq = 1
+  return { type: 'operation', data: { operation: wbOp, write_bases: t.write_bases } }
+})
+assert(wbCas.ok === true, 'write_bases 事件写入')
+rmSync(snapPath('task_wb'), { force: true })
+const wbRebuilt = store.getTask(WS, 'task_wb')
+assert(wbRebuilt?.write_bases?.length === 1 && wbRebuilt.write_bases[0].read_ref === 'wbase_1' && wbRebuilt.write_base_seq === 1, `快照丢失后 write_bases 恢复（得 ${JSON.stringify(wbRebuilt?.write_bases)} / seq=${wbRebuilt?.write_base_seq}）`)
+
 // ── 跨"重启"：新模块实例读同目录 ──
 const store2 = await import(pathToFileURL(join(__dirname, '..', 'tools', 'entry-store.js')).href + `?v=${Date.now()}`)
 const got2 = store2.getTask(WS, 'task_a')
@@ -91,7 +112,7 @@ assert(dr.dry_run === true && existsSync(snapPath('task_a')), 'prune dryRun 无�
 
 // ── prune：真实终态 cancelled/completed 也删（回归修复：此前只认 done/abandoned）──
 for (const lc of ['cancelled', 'completed']) {
-  const tt = { task_id: 'task_' + lc, revision: 1, route: 'change', lifecycle: lc, node: lc, materials: [], operations: [], workspace_dir: WS, request_id: 'req_' + lc }
+  const tt = { task_id: 'task_' + lc, revision: 1, route: 'change', lifecycle: lc, node: lc, materials: [], operations: [], workspace_dir: WS, request_id: 'req_' + lc, ...(lc === 'completed' ? { completion: { closure_outcome: 'normal' } } : {}) }
   store.putTask(WS, tt, { type: 'task_created', task: tt })
   const o = Date.now() / 1000 - 3600 * 48
   utimesSync(snapPath('task_' + lc), o, o)
@@ -99,6 +120,13 @@ for (const lc of ['cancelled', 'completed']) {
 const pr2 = store.pruneTasks(WS, { maxAgeHours: 24 })
 assert(pr2.pruned === 2, `prune 删真实终态 cancelled/completed 2（得 ${pr2.pruned}）`)
 assert(!existsSync(snapPath('task_cancelled')) && !existsSync(snapPath('task_completed')), 'cancelled/completed 快照移除')
+// F7：legacy completed 没有 closure 记录 → 无法证明是正常完成，TTL 必须保守保留。
+const legacy = { task_id: 'task_legacy_done', revision: 1, route: 'change', lifecycle: 'completed', node: 'completed', materials: [], operations: [], workspace_dir: WS }
+store.putTask(WS, legacy, { type: 'task_created', task: legacy })
+const oldLegacy = Date.now() / 1000 - 3600 * 48
+utimesSync(snapPath('task_legacy_done'), oldLegacy, oldLegacy)
+const pr3 = store.pruneTasks(WS, { maxAgeHours: 24 })
+assert(pr3.pruned === 0 && existsSync(snapPath('task_legacy_done')), 'F7 legacy completed 保守保留（不得猜成 normal）')
 
 // ── E2 stateless：MALONG_ENTRY_EPHEMERAL=1 → 不落 state dir（重启即丢）──
 process.env.MALONG_ENTRY_EPHEMERAL = '1'

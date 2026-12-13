@@ -106,6 +106,7 @@ assert(r.from === 'dupe', 'callTool 走被覆盖的 handler（重复名最后者
 const usageLines = readFileSync(USAGE, 'utf-8').trim().split('\n').map(l => JSON.parse(l))
 assert(usageLines.length === 1, 'usage 记录 1 条')
 assert(usageLines[0].tool === 'good_tool' && usageLines[0].success === true, 'usage 条目工具名+成功')
+assert(usageLines[0].error_code === null, `成功调用 error_code=null（得 ${JSON.stringify(usageLines[0].error_code)}）`)
 assert(usageLines[0].duration_ms >= 0, 'usage 记录耗时')
 
 // ── callTool handler 抛异常 ──

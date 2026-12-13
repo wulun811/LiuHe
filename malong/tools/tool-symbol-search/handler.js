@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { existsSync } from 'node:fs'
 import { parseMalongignore } from '../../file-collector.js'
 import { INDEX_SCOPE_NOTE } from '../../index-scope.js'
+import { initWorkspaceGuarded } from '../entry-shared.js'
 
 export async function handle(args, context) {
   const { codeIndexService, getWorkspaceDir } = context
@@ -28,7 +29,8 @@ export async function handle(args, context) {
   }
 
   // 初始化 workspace 数据库
-  await codeIndexService.initWorkspace(workspaceDir)
+  const initFail = await initWorkspaceGuarded(codeIndexService, workspaceDir)
+  if (initFail) return initFail
 
   const query = args?.query || ''
   // 第二轮审查：非串 query 不得进入 LIKE/正则路径（{} 裸抛）

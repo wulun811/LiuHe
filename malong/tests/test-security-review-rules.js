@@ -34,6 +34,8 @@ const vuln = [
   ['SQL 拼接', 'const q = "SELECT * FROM users WHERE id = " + uid', 'sql-concat'],
   ['innerHTML', 'el.innerHTML = html', 'innerHTML'],
   ['密码硬编码', "const password = 'hunter2secret'", 'password-hardcode'],
+  ['SECRET_KEY 硬编码（下划线形态）', "export const SECRET_KEY = 'sk-live-abc123456789'", 'api-key-hardcode'],
+  ['sk- 前缀密钥', "const k = 'sk-live-9f8e7d6c5b4a'", 'api-key-hardcode'],
   ['spawn shell=true', "spawn('cmd', args, { shell: true })", 'spawn-shell'],
   // r12（C1 教训）：模板字符串 ${} / $() 命令替换 / execFile+shell 拼接——旧规则只认 `+` 拼接全漏
   ['exec 模板插值', 'execSync(`rm -rf ${dir}`)', 'exec-cmd-tpl'],
@@ -96,6 +98,15 @@ f = await scan("execFile('node', ['--name=' + x])")
 assert('r12.4: execFile 参数数组拼接不误报', !has(f, 'cmd-name-concat'), JSON.stringify(f.map(x => x.id)))
 f = await scan("spawn('git', ['status'])")
 assert('r12.4: spawn 常量命令名不误报', !has(f, 'cmd-name-concat') && !has(f, 'cmd-name-tpl'), JSON.stringify(f.map(x => x.id)))
+// 复验 P2：两参 shell:true 与裸变量命令此前整表漏网（manifest 声称覆盖 exec/spawn）
+f = await scan("spawn(c, { shell: true })")
+assert('复验: spawn(cmd,{shell:true}) 报 shell-true', has(f, 'shell-true'), JSON.stringify(f.map(x => x.id)))
+f = await scan('execSync(cmd)')
+assert('复验: execSync(cmd) 裸变量报 exec-var-cmd', has(f, 'exec-var-cmd'), JSON.stringify(f.map(x => x.id)))
+f = await scan('child_process.execSync(cmd)')
+assert('复验: 成员形态 execSync(cmd) 报 exec-var-cmd-member', has(f, 'exec-var-cmd-member'), JSON.stringify(f.map(x => x.id)))
+f = await scan("spawn('cmd', ['--x'])")
+assert('复验: spawn 常量+argv 不误报 shell-true/exec-var', !has(f, 'shell-true') && !has(f, 'exec-var-cmd'), JSON.stringify(f.map(x => x.id)))
 f = await scan("spawn('cmd', args, { shell: true })")
 assert('r12.4: spawn shell:true 无拼接不报 cmd-name-concat（spawn-shell 已管）', !has(f, 'cmd-name-concat'), JSON.stringify(f.map(x => x.id)))
 
@@ -230,6 +241,16 @@ console.log('── r58 同规则聚合 ──')
 }
 
 console.log(`\n═══════════════════════════════════════`)
+// ── DSH 体检 P2：.env.example 模板不报 dotenv-secret；真 .env 仍报；非密钥键不报 ──
+{
+  const exR = await handle({ workspace_dir: MALONG, file: '.env.example', source: 'NODE_ENV=production\nDATABASE_URL=postgres://localhost:5432/app\n' }, {})
+  assert('.env.example 模板文件不报 dotenv-secret', !has(exR.findings || [], 'dotenv-secret'), JSON.stringify((exR.findings || []).map(f => f.id)))
+  const realR = await handle({ workspace_dir: MALONG, file: '.env', source: 'DATABASE_URL=postgres://user:s3cretpass@db:5432/app\n' }, {})
+  assert('真 .env 带凭证 URL 仍报 dotenv-secret', has(realR.findings || [], 'dotenv-secret'), JSON.stringify((realR.findings || []).map(f => f.id)))
+  const neR = await handle({ workspace_dir: MALONG, file: '.env', source: 'NODE_ENV=production\n' }, {})
+  assert('.env 的 NODE_ENV 非密钥键不报', !has(neR.findings || [], 'dotenv-secret'), JSON.stringify((neR.findings || []).map(f => f.id)))
+}
+
 console.log(`== test-security-review-rules: ${passed} passed, ${failed} failed ==`)
 
 process.exit(failed > 0 ? 1 : 0)

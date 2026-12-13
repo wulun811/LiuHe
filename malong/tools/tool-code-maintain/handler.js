@@ -15,6 +15,16 @@ import { proposeImportFixes, selectProposals, MAINTAIN_RULES_VERSION } from '../
 
 const ACTIONS = ['plan', 'apply']
 
+// 0.7.3 复验 P3：base_versions 按文件去重（code_batch 已去重，maintain 此前按提案逐条记、
+// 同文件多提案刷出重复条目）；同文件多条提案的 base 都是写前同一哈希，首条为准
+function dedupeBaseVersions(normalized) {
+  const byFile = new Map()
+  for (const n of normalized || []) {
+    if (!byFile.has(n.file_path)) byFile.set(n.file_path, { file: n.file_path, base: n.base_version?.file?.hash || null })
+  }
+  return [...byFile.values()]
+}
+
 export async function handle(args, context) {
   const workspaceDir = args?.workspace_dir
   if (typeof workspaceDir !== 'string' || !workspaceDir) {
@@ -27,7 +37,7 @@ export async function handle(args, context) {
   }
   const task = getTask(workspaceDir, task_id)
   if (!task) return unknownTaskError(workspaceDir, task_id)
-  if (task.workspace_dir !== workspaceDir) return makeError('task_workspace_mismatch', `task ${task_id} belongs to a different workspace_dir`)
+  if (task.workspace_dir !== workspaceDir) return makeError('task_workspace_mismatch', `task ${task_id} belongs to workspace_dir ${task.workspace_dir}, not ${workspaceDir}`, 'Retry with top-level workspace_dir="' + task.workspace_dir + '" — that is the workspace this task_id belongs to (searched: "' + workspaceDir + '").')
   const ver = ensureTaskVersion(task)
   if (!ver.ok) return makeError('task_version_unsupported', `task ${task_id} ${ver.message}`, 'Upgrade the server or start a new task with code_task.')
   if (args?.expected_state_revision != null && args.expected_state_revision !== task.revision) {
@@ -159,7 +169,7 @@ export async function handle(args, context) {
     prepared = {
       operation_id: newOperationId(), request_id: args.request_id, payload_hash,
       state: 'prepared', kind: 'maintain', files: plannedFiles, mode: 'all_or_nothing',
-      base_versions: normalized.map(n => ({ file: n.file_path, base: n.base_version?.file?.hash || null })),
+      base_versions: dedupeBaseVersions(normalized),
       pre_hashes, intended_hashes: pv.intended_files || null, created: new Date().toISOString(),
     }
     const cas = updateTaskCas(workspaceDir, task_id, task.revision, (t) => operationEvent(t, prepared, { node: 'maintain' }))
@@ -182,7 +192,7 @@ export async function handle(args, context) {
   const finalOp = {
     ...(prepared || {
       operation_id: newOperationId(), request_id: null, payload_hash, kind: 'maintain', files, mode: 'all_or_nothing',
-      base_versions: normalized.map(n => ({ file: n.file_path, base: n.base_version?.file?.hash || null })), created: now,
+      base_versions: dedupeBaseVersions(normalized), created: now,
     }),
     state: 'succeeded', updated: now,
     result_hashes: r.intended_files || null,

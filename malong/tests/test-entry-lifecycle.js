@@ -219,6 +219,23 @@ assert(r.budget && r.budget.effective === 100000, 'budget_hint 超上限 → eff
   assert(r.budget.marker_overhead >= 10, '7-B 回传 marker_overhead（得 ' + JSON.stringify(r.budget.marker_overhead) + '）')
 }
 
+// ── 5c. 文件模式长文：头尾双窗口（而不是只看开头，目标定义常在尾部）──
+{
+  const longLines = Array.from({ length: 120 }, (_, i) => `line_${i + 1}_` + 'x'.repeat(40))
+  writeFileSync(join(WS, 'src/long2.txt'), longLines.join('\n'))
+  r = await readSymbol.handle({ workspace_dir: WS, locator: { file_path: 'src/long2.txt' }, budget_hint: 800 }, {})
+  assert(r.budget?.window?.mode === 'head+tail', '文件模式长文使用头尾双窗口（得 ' + JSON.stringify(r.budget?.window) + '）')
+  assert(/line_1_/.test(r.symbol.text) && /line_120_/.test(r.symbol.text), '头尾内容都可见（得 head=' + /line_1_/.test(r.symbol.text) + ' tail=' + /line_120_/.test(r.symbol.text) + '）')
+  assert(/middle omitted/.test(r.symbol.text), '中间省略有显式标记')
+  assert(r.budget.used_estimate <= r.budget.effective, '双窗口仍不超 effective（得 used=' + r.budget.used_estimate + ' effective=' + r.budget.effective + '）')
+  const r400 = await readSymbol.handle({ workspace_dir: WS, locator: { file_path: 'src/long2.txt' }, budget_hint: 400 }, {})
+  assert(r400.budget?.window?.mode === 'head+tail' && r400.budget.window.head_chars >= 120, `trial2 400 预算头窗保底 120（得 ${JSON.stringify(r400.budget?.window)}）`)
+  assert(!/\[truncated\]/.test(r400.symbol?.text || ''), 'trial2 双窗口尾部不再缀 [truncated] 冗余标记')
+  assert(r400.budget.used_estimate <= r400.budget.effective, 'trial2 400 双窗口不超 effective')
+  const rs = await readSymbol.handle({ workspace_dir: WS, locator: { file_path: 'src/long2.txt' }, context_lines: 0, budget_hint: 200 }, {})
+  assert(rs.budget?.window?.mode === 'head', '低于双窗口门槛（200）仍走头部截断（得 ' + JSON.stringify(rs.budget?.window) + '）')
+}
+
 // ── 6. D-02（2026-10-29 专家裁决 A）：全部终态拒绝副作用写入，且活跃候选不再推荐终态任务 ──
 // 旧实现写守卫只拦 cancelled，实测 completed/done/abandoned 都能写盘（与 pruneTasks 把
 // 它们当终态清理相矛盾）。专家裁定：终态 = 关闭，延续工作应新建任务。
@@ -232,6 +249,17 @@ assert(r.budget && r.budget.effective === 100000, 'budget_hint 超上限 → eff
     assert(res.error === 'task_terminal', 'D-02 ' + lc + ' 错误码为 task_terminal（得 ' + JSON.stringify(res.error) + '）')
     assert(readFileSync(join(WS, F), 'utf-8') === ORIG, 'D-02 ' + lc + ' 拒绝时磁盘未被改动')
   }
+  // trial2：completed 的 dry_run 只读预览放行（与 code_check 预览同口径；cancelled 除外——拒绝+reopen 指引由 §1 锁定）；落盘仍拒绝（上方 dry_run:false 已断言）
+  {
+    writeFileSync(join(WS, F), ORIG)
+    const prev = await patch.handle({ workspace_dir: WS, task_id: 't_term_completed', locator: { file_path: F }, patch: PATCH, dry_run: true }, ctx)
+    assert(prev.ok === true && prev.observation?.effect === 'preview' && prev.observation?.terminal_preview === true, `trial2 终态 patch 只读预览放行（得 ok=${prev.ok} err=${prev.error}）`)
+    assert(prev.next_action === null && /terminal/.test(prev.next_step || ''), 'trial2 终态 patch 预览不推 apply（next_action=null）')
+    assert(readFileSync(join(WS, F), 'utf-8') === ORIG, 'trial2 终态 patch 预览不落盘')
+    const prevB = await batch.handle({ workspace_dir: WS, task_id: 't_term_completed', writes: [{ read_ref: 'read_1', edit_mode: 'patch', patch: PATCH }], dry_run: true }, ctx)
+    assert(prevB.ok === true && prevB.observation?.terminal_preview === true && prevB.next_action === null, `trial2 终态 batch 只读预览放行（得 ok=${prevB.ok} err=${prevB.error}）`)
+    assert(readFileSync(join(WS, F), 'utf-8') === ORIG, 'trial2 终态 batch 预览不落盘')
+  }
   // 单一判据：isTerminalLifecycle 对 4 个终态均 true，active 为 false
   const { isTerminalLifecycle } = store
   for (const lc of ['cancelled', 'completed', 'done', 'abandoned']) {
@@ -243,6 +271,13 @@ assert(r.budget && r.budget.effective === 100000, 'budget_hint 超上限 → eff
   assert(st.ok !== false, 'D-02 终态任务历史仍可查询（得 ' + JSON.stringify(st.error || 'ok') + '）')
   // 活跃候选不得推荐终态任务
   const unk = shared.unknownTaskError(WS, 'task_does_not_exist')
+  assert(typeof unk.suggestion === 'string' && unk.suggestion.includes('searched workspace_dir="' + WS + '"'), 'D-02b: task_not_found 建议点名实际搜索的工作区（得 ' + JSON.stringify(unk.suggestion) + '）')
+  const OTHER = join(TMP, 'other-ws')
+  mkdirSync(OTHER, { recursive: true })
+  store.putTask(OTHER, { task_id: 't_mismatch_ws', revision: 1, route: 'change', lifecycle: 'active', node: 'read', materials: [], operations: [], evidence: [], workspace_dir: WS })
+  const mm = await statusMod.handle({ workspace_dir: OTHER, task_id: 't_mismatch_ws' }, ctx)
+  assert(mm.error === 'task_workspace_mismatch' && typeof mm.message === 'string' && mm.message.includes(WS) && mm.message.includes(OTHER), 'D-02b: mismatch 报文点名两个工作区（得 ' + JSON.stringify(mm.message || mm.error) + '）')
+  assert(typeof mm.suggestion === 'string' && mm.suggestion.includes(WS), 'D-02b: mismatch 建议给出任务所属工作区（得 ' + JSON.stringify(mm.suggestion) + '）')
   const cands = /workspace \(([^)]*)\)/.exec(unk.suggestion || '')
   if (cands) {
     const list = cands[1].split(',').map(s => s.trim())

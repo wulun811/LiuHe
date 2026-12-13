@@ -96,10 +96,12 @@ function extractChunks(absPath) {
     chunks.push({ line: i + 1, text: text.slice(0, 400) })
   }
   // 字符串字面量也是人写的语义（错误文案/提示语），但只取较长的，避免噪声
+  // ASCII 只额外收含空白的短语型文案（如 'divide by zero'）：错误消息类字面量是人写语义，
+  // 而单词型字符串多为路径/键名，进语料只会淹没检索（DSH 实测摩擦）。
   for (let i = 0; i < lines.length && chunks.length < MAX_CHUNKS_PER_FILE; i++) {
     for (const m of lines[i].matchAll(/'([^'\n]{8,80})'|"([^"\n]{8,80})"/g)) {
       const s = m[1] || m[2]
-      if (s && /[\u4e00-\u9fff]/.test(s)) chunks.push({ line: i + 1, text: s })
+      if (s && (/[\u4e00-\u9fff]/.test(s) || s.trim().includes(' '))) chunks.push({ line: i + 1, text: s })
     }
   }
 

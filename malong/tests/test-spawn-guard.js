@@ -3,8 +3,8 @@
 // Windows：无进程组——超时 taskkill /T 杀树（win32 分支用 node 挂起进程等价验证）
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { readFileSync, rmSync, mkdirSync } from 'node:fs'
+import { execFileSync, spawnSync, spawn } from 'node:child_process'
+import { readFileSync, rmSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs'
 import os from 'node:os'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -14,6 +14,8 @@ function assert(cond, msg) {
   if (cond) { pass++; console.log(`  ok ${msg}`) }
   else { fail++; console.log(`  FAIL ${msg}`) }
 }
+// 隔离状态目录：spawn-guard 模块加载时会清扫无主命令组记录——测试不碰真实状态目录
+process.env.MALONG_STATE_DIR = join(os.tmpdir(), 'opencode', 'sg-state-main')
 const { spawnWithGroup } = await import(pathToFileURL(join(__dirname, '..', 'spawn-guard.js')).href)
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
@@ -133,6 +135,114 @@ const isWin = process.platform === 'win32'
   assert(_winQuote('he said "hi"') === '"he said ""hi"""', '内部引号双写')
   assert(_winQuote('C:\\dir\\') === 'C:\\dir\\', '纯路径安全 token 免引号（行尾单反斜杠无需双写）')
   assert(_winQuote('C:\\my dir\\') === '"C:\\my dir\\\\"', '需引号时行尾反斜杠双写（防 CRT 转义引号）')
+}
+
+// ⑦ 2026-12-01 自查：父进程消失（process.exit / SIGKILL）时命令的整组必须跟着收掉。
+// 旧实现只在超时/取消时杀组——MCP 进程一走，npm test / pytest 等命令连同孙进程继续跑成无主重负载。
+if (!isWin) {
+  const dir = join(os.tmpdir(), 'opencode')
+  try { mkdirSync(dir, { recursive: true }) } catch {}
+  const script = join(dir, 'sg-orphan-parent-' + Date.now() + '.mjs')
+  const clientUrl = pathToFileURL(join(__dirname, '..', 'spawn-guard.js')).href
+  writeFileSync(script, [
+    'import { spawnWithGroup } from ' + JSON.stringify(clientUrl),
+    "const mode = process.argv[2]",
+    "const marker = process.argv[3]",
+    "spawnWithGroup('bash', ['-c', 'sleep 300 & echo $! > \"' + marker + '\"; wait'], { timeout: 120000 }).catch(() => {})",
+    "await new Promise((r) => setTimeout(r, 900))",
+    "if (mode === 'exit') process.exit(0)",
+    "process.kill(process.pid, 'SIGKILL')",
+    '',
+  ].join('\n'))
+  for (const mode of ['exit', 'kill']) {
+    const marker = join(dir, 'sg-orphan-' + mode + '-' + Date.now() + '.pid')
+    spawnSync(process.execPath, [script, mode, marker], { stdio: 'ignore', timeout: 30000 })
+    let pid = ''
+    for (let i = 0; i < 20 && !pid; i++) { await sleep(100); try { pid = readFileSync(marker, 'utf-8').trim() } catch {} }
+    let dead = false
+    for (let i = 0; i < 40 && pid; i++) {
+      if (spawnSync('kill', ['-0', pid]).status !== 0) { dead = true; break }
+      await sleep(100)
+    }
+    assert(!!pid && dead, '父进程 ' + (mode === 'exit' ? 'process.exit' : 'SIGKILL') + ' 后孙进程被回收（pid=' + pid + '）')
+    if (pid && spawnSync('kill', ['-0', pid]).status === 0) { try { process.kill(Number(pid), 'SIGKILL') } catch {} }
+  }
+  try { rmSync(script, { force: true }) } catch {}
+} else {
+  console.log('  - skip ⑦：Windows 无父死信号（仅有优雅退出钩子）')
+}
+
+// ⑧ 2026-12-01：监督进程本身被强杀时的两道兜底（Linux：/proc starttime 核对）
+//   ① 父进程还活着 → close 时没收到 exit 消息 → 父进程直接收整组；
+//   ② 父进程也被强杀 → 活跃记录留在状态目录，下一个 malong 进程启动时清扫。
+if (isWin) {
+  console.log('  - skip ⑧：Windows 无 /proc 核对与进程组')
+} else {
+  const dir = join(os.tmpdir(), 'opencode')
+  const script = join(dir, 'sg-kill-parent-' + Date.now() + '.mjs')
+  const clientUrl = pathToFileURL(join(__dirname, '..', 'spawn-guard.js')).href
+  writeFileSync(script, [
+    'import { spawnWithGroup } from ' + JSON.stringify(clientUrl),
+    'const marker = process.argv[2]',
+    "spawnWithGroup('bash', ['-c', 'sleep 300 & echo $! > \"' + marker + '\"; wait'], { timeout: 120000 }).catch(() => {})",
+    "await new Promise((r) => setTimeout(r, 60000))",
+    '',
+  ].join('\n'))
+  const readRecord = (state) => {
+    try {
+      const d = join(state, 'spawn-guard-active')
+      for (const f of readdirSync(d)) {
+        if (!f.endsWith('.json')) continue
+        try { return JSON.parse(readFileSync(join(d, f), 'utf-8')) } catch {}
+      }
+    } catch {}
+    return null
+  }
+  const waitFor = async (fn, ms) => {
+    const t0 = Date.now()
+    while (Date.now() - t0 < ms) { const v = fn(); if (v) return v; await sleep(100) }
+    return null
+  }
+  const alivePid = (pid) => spawnSync('kill', ['-0', String(pid)]).status === 0
+
+  // ① 父进程活着，监督进程被 SIGKILL
+  {
+    const state = join(dir, 'sg-state-a-' + Date.now())
+    const marker = join(dir, 'sg-8a-' + Date.now() + '.pid')
+    const child = spawn(process.execPath, [script, marker], { env: { ...process.env, MALONG_STATE_DIR: state }, stdio: 'ignore' })
+    const rec = await waitFor(() => readRecord(state), 8000)
+    const gpid = await waitFor(() => { try { return readFileSync(marker, 'utf-8').trim() } catch { return null } }, 8000)
+    assert(!!rec && !!rec.sup_pid && !!gpid, '⑧a 活跃记录带 pgid/监督进程 pid，命令已起', 'rec=' + JSON.stringify(rec && { pgid: rec.pgid, sup: rec.sup_pid }) + ' gpid=' + gpid)
+    if (rec && rec.sup_pid) { try { process.kill(rec.sup_pid, 'SIGKILL') } catch {} }
+    const deadA = !!gpid && !!await waitFor(() => !alivePid(Number(gpid)), 6000)
+    assert(deadA, '⑧a 监督进程被强杀 → 父进程立即收掉命令组（gpid=' + gpid + '）')
+    const gone = await waitFor(() => !readRecord(state), 3000)
+    assert(!!gone, '⑧a 正常收尾后活跃记录被删除')
+    try { child.kill('SIGKILL') } catch {}
+    await sleep(200)
+    try { rmSync(state, { recursive: true, force: true }) } catch {}
+  }
+
+  // ② 父进程 + 监督进程都被 SIGKILL → 下次启动清扫
+  {
+    const state = join(dir, 'sg-state-b-' + Date.now())
+    const marker = join(dir, 'sg-8b-' + Date.now() + '.pid')
+    const child = spawn(process.execPath, [script, marker], { env: { ...process.env, MALONG_STATE_DIR: state }, stdio: 'ignore' })
+    const rec = await waitFor(() => readRecord(state), 8000)
+    const gpid = await waitFor(() => { try { return readFileSync(marker, 'utf-8').trim() } catch { return null } }, 8000)
+    assert(!!rec && !!gpid, '⑧b 记录与命令已就绪', 'rec=' + JSON.stringify(rec && { pgid: rec.pgid }) + ' gpid=' + gpid)
+    if (rec && rec.sup_pid) { try { process.kill(rec.sup_pid, 'SIGKILL') } catch {} }
+    try { child.kill('SIGKILL') } catch {}
+    await sleep(500)
+    assert(!!gpid && alivePid(Number(gpid)), '⑧b 无人看管时命令仍在跑（基线：证明兜底不是多余）')
+    // 新进程 import spawn-guard → 模块加载即清扫
+    const sweep = spawnSync(process.execPath, ['-e', 'import(' + JSON.stringify(clientUrl) + ').then(() => setTimeout(() => {}, 400))'], { env: { ...process.env, MALONG_STATE_DIR: state }, timeout: 15000 })
+    const deadB = !!gpid && !!await waitFor(() => !alivePid(Number(gpid)), 5000)
+    assert(deadB, '⑧b 下一个 malong 进程启动后清扫掉无主命令组（gpid=' + gpid + '，sweep exit=' + sweep.status + '）')
+    if (!deadB && gpid) { try { process.kill(-Number(gpid), 'SIGKILL') } catch {} }
+    try { rmSync(state, { recursive: true, force: true }) } catch {}
+  }
+  try { rmSync(script, { force: true }) } catch {}
 }
 
 console.log(`== test-spawn-guard: ${pass} passed, ${fail} failed ==`)

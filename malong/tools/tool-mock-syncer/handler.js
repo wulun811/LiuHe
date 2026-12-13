@@ -223,6 +223,9 @@ export async function handle(args, context) {
   let nextStep = null
   if (mismatches.length > 0) {
     nextStep = `Fix mismatches above, then verify: test_bridge(action="run")`
+  } else if (allMocks.length === 0) {
+    // Tier3：0 检查 ≠ 同步——没找到 mock 就如实说没找到，别给「in sync」的结论
+    nextStep = `No mocks found for ${functionName} (0 checked) — nothing was verified. Check the function name or test file locations.`
   } else {
     nextStep = `Mocks are in sync. Run tests: test_bridge(action="run")`
   }

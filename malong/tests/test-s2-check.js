@@ -59,6 +59,7 @@ assert(/ignored/i.test(r.observation?.note || ''), `async 无 run → note 明�
 // ── 通过 → validated ──
 r = await check.handle({ workspace_dir: WS, task_id: 'task_p', checks: ['test'], run: true, request_id: 'ck_1' }, ctx)
 assert(r.ok === true && r.observation?.evidence?.[0]?.result === 'passed', `通过 → evidence passed（得 ${r.observation?.evidence?.[0]?.result}）`)
+assert(r.observation?.timings && Number.isFinite(r.observation.timings.total_ms) && Number.isFinite(r.observation.timings.checks_ms), `A03 code_check timings 可见（得 ${JSON.stringify(r.observation?.timings)}）`)
 assert(r.observation?.evidence?.[0]?.source === 'verify_pipeline' && r.observation.evidence[0].provenance?.tool === 'verify_pipeline', 'T21 证据溯源 = verify_pipeline（委派）')
 assert(r.observation?.result_kind === 'validated', `通过+有 patch → validated（得 ${r.observation?.result_kind}）`)
 assert(store.getTask(WS, 'task_p').result_kind === 'validated', '持久化 result_kind=validated')
@@ -121,6 +122,7 @@ assert(r.observation?.evidence?.[0]?.result === 'skipped', `exit0 但 0 测试 �
 assert(r.observation?.result_kind !== 'validated', `0 测试不算绿（得 ${r.observation?.result_kind}）`)
 // WP08R-3 W4-C F1：ran+exit0 但无协议 → 教 verifier:'exit'（可执行 next_action），不是"无可运行检查"
 assert(r.next_action?.tool === 'code_check' && r.next_action?.args?.verifier === 'exit' && r.next_action?.args?.run === true, `exit0 无协议 → next_action 教 verifier=exit（得 ${JSON.stringify(r.next_action)}）`)
+assert((r.observation?.evidence?.[0]?.limitations || []).some(l => /ran and exited 0 but reported no recognized test protocol/.test(l)), `trial2 limitations 不再误报 no script/target（得 ${JSON.stringify(r.observation?.evidence?.[0]?.limitations)}）`)
 assert(/protocol\/declaration gap, not a code defect/.test(r.next_step || ''), `exit0 无协议 → next_step 明示协议缺口非代码缺陷（得 ${r.next_step}）`)
 const rz2 = await check.handle({ workspace_dir: WSZ, task_id: 'task_z', checks: ['test'], run: true, request_id: 'ck_z2', verifier: 'exit' }, ctx)
 assert(rz2.observation?.evidence?.[0]?.result === 'passed' && rz2.observation?.result_kind === 'validated', `verifier=exit 声明后 exit0 → passed/validated（得 ${rz2.observation?.evidence?.[0]?.result}/${rz2.observation?.result_kind}）`)
@@ -197,6 +199,18 @@ assert(rebuilt.result_kind === 'validated' && rebuilt.evidence[0].result === 'pa
   const rw = await check.handle({ workspace_dir: WS3, task_id: 'task_wdir', checks: ['typecheck'], run: true, workdir: 'sub' }, ctx)
   const evW = (rw.observation?.evidence || [])[0]
   assert(rw.ok === true && evW && evW.scope === 'sub', 'G2-E workdir 传到 verify-pipeline（证据 scope=sub；得 ' + JSON.stringify({ scope: evW && evW.scope, result: evW && evW.result }) + '）')
+}
+
+// ── 终态预览：run=false 仍可预演；run=true 必须 task_terminal ──
+{
+  const WST = mkWs('wst', 'node tests/t.test.js')
+  const term = { task_id: 'task_term', revision: 1, route: 'change', lifecycle: 'completed', node: 'completed', completion: { closure_outcome: 'normal', verification: 'not_applicable' }, materials: [], operations: [], evidence: [], workspace_dir: WST }
+  shared.putTask(WST, term, { type: 'task_created', task: term })
+  const pv = await check.handle({ workspace_dir: WST, task_id: 'task_term', checks: ['test'], run: false }, ctx)
+  assert(pv.ok === true && pv.observation?.effect === 'preview' && pv.observation?.dry_run === true, '终态任务仍允许 code_check 只读预览')
+  assert(pv.next_action === null && /completed/i.test(pv.next_step || ''), '终态预览不再推荐 run=true（否则照做必被 task_terminal 拒）')
+  const blocked = await check.handle({ workspace_dir: WST, task_id: 'task_term', checks: ['test'], run: true }, ctx)
+  assert(blocked.ok === false && blocked.error === 'task_terminal', '终态任务 run=true 仍被 task_terminal 拒绝')
 }
 
 console.log(`\n=== test-s2-check: ${pass} passed, ${fail} failed ===`)

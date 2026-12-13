@@ -1,7 +1,7 @@
 {
   "name": "reindex",
   "version": "0.0.5",
-  "description": "MUST run FIRST: index workspace before ALL other malong tools. Over-threshold workspaces require two-step confirm (call → get token → confirm). blocking/force options. malong = LLM-native toolset.",
+  "description": "Index workspace (incremental by default). Graph entry auto-indexes on code_task; in graph mode call via invoke_capability(name=\"reindex\") for force/blocking/status. Over-threshold workspaces require two-step confirm (call → get token → confirm). blocking/force options.",
   "inputSchema": {
     "type": "object",
     "properties": {

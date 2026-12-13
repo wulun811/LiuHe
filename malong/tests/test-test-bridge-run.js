@@ -193,7 +193,16 @@ try { rmSync(WS, { recursive: true, force: true }) } catch {}
   writeFileSync(join(nd2, 'package.json'), JSON.stringify({ name: 'tb-detect', scripts: { test: 'node --test' } }))
   writeFileSync(join(nd2, 'tests', 'one.test.js'), "const test = require('node:test')\ntest('x', () => {})\n")
   const rNoScope = await handle({ action: 'run', workspace_dir: nd2, timeout: 60 }, {})
-  assert(rNoScope.error === 'unsupported_framework' && String(rNoScope.message).includes('verify_pipeline') && String(rNoScope.message).includes('running. For framework=node'), `④i node --test 项目无 scope → unsupported+hint（含断句）（得 ${rNoScope.error}/${String(rNoScope.message).slice(0, 80)}）`)
+  // 0.7.2 复验 P3：node 项目无 scope 且 package.json 有 test 脚本 → 跑 npm test（scope_note 透明化），不再只报错
+  assert(rNoScope.error === undefined && rNoScope.framework === 'node' && rNoScope.command === 'npm test' && rNoScope.exit_code === 0 && String(rNoScope.scope_note || '').includes('package.json'), `④i node 无 scope 有 test 脚本 → npm test 跑绿（得 ${JSON.stringify({ e: rNoScope.error, f: rNoScope.framework, c: rNoScope.command, x: rNoScope.exit_code, n: rNoScope.scope_note })})`)
+  // 失败路径：显式 framework=node 且无 test 脚本 → 仍给文件 scope 指引（文案不矛盾旧口径保留）
+  const nd3 = join(os.tmpdir(), 'opencode', 'b13-tb-noscript-ws')
+  try { rmSync(nd3, { recursive: true, force: true }) } catch {}
+  mkdirSync(nd3, { recursive: true })
+  writeFileSync(join(nd3, 'package.json'), JSON.stringify({ name: 'tb-noscript' }))
+  const rNoScript = await handle({ action: 'run', workspace_dir: nd3, framework: 'node', timeout: 60 }, {})
+  assert(rNoScript.error === 'unsupported_framework' && String(rNoScript.message).includes('runs test files only') && !String(rNoScript.message).includes('is not supported for running'), `④i node 无 scope 无脚本 → scope 指引不矛盾（得 ${rNoScript.error}/${String(rNoScript.message).slice(0, 80)}）`)
+  try { rmSync(nd3, { recursive: true, force: true }) } catch {}
   const rAuto = await handle({ action: 'run', workspace_dir: nd2, scope: 'tests/one.test.js', timeout: 60 }, {})
   assert(rAuto.framework === 'node' && rAuto.exit_code === 0, `④i 自动识别 node 框架并跑绿（得 ${rAuto.framework}/${rAuto.exit_code}）`)
   // dogfood-050 r3：通过用例 file 回填 scope（旧实现逐用例 file:""，失败项才有文件名）

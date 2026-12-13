@@ -53,6 +53,13 @@
       "partial": {
         "type": "boolean",
         "description": "Apply successful edits even if some fail (returns applied/failed indices)"
+      },
+      "allow_protected_path": {
+        "type": "boolean",
+        "description": "Confirm intentional edit of a protected path (node_modules/.env/...); first attempt returns PATH_BLOCKED with confirm_required"
+      },
+      "base_version": {
+        "description": "Optional version anchor (sha256 hex or {file:{hash}} from code_read): mismatch refuses the write with VERSION_CONFLICT"
       }
     },
     "required": [

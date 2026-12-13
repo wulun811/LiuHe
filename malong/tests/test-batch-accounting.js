@@ -57,7 +57,8 @@ async function readRef(file) {
   }, ctx)
   assert(r.ok === true, '① best_effort 调用应返回 ok:true（得 ' + JSON.stringify(r.error || r.ok) + '）')
   const sum = String(r.observation?.summary || '')
-  assert(/1 written/.test(sum), '① summary 必须报 1 written（得 ' + sum + '）')
+  // 复验 P3：摘要按条目计数（旧 "1 written" 按文件计、是 P0 伪装面，已改为 edit(s) 口径）
+  assert(/1 edit\(s\) in 2 file\(s\)/.test(sum), '① summary 按条目报 1 edit(s)（得 ' + sum + '）')
   assert(/1 failed/.test(sum), '① summary 必须报 1 failed（得 ' + sum + '）')
   assert(!/Applied batch to 2 file/.test(sum), '① 不得再说 Applied to 2 file(s)（得 ' + sum + '）')
   const files = r.observation?.receipt?.files || []

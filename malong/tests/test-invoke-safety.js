@@ -232,6 +232,19 @@ assert(existsSync(join(TMP, 'inflight-created.js')) === false, 'D: 未发生副�
   assert(a3.unknown_args && a3.unknown_args.length === 1 && a3.unknown_args[0] === 'label', 'N03: schema 外参数进 unknown_args 不静默（得 ' + brief(a3.unknown_args) + '）')
   const a4 = am.buildInvokeAction('rename_symbol', 'file=..., symbol=foo')
   assert(a4.args_complete === false, 'N03: 省略号占位不冒充完整参数（得 ' + brief(a4) + '）')
+  // DSH 体检 P2：引号占位符 "..." 不得标 args_complete（旧实现当真字符串收进 args）
+  const a5 = am.buildInvokeAction('code_quality', 'file="..."')
+  assert(a5.args_complete === false && a5.args.file === undefined, 'P2 占位符：file="..." 不进 args、不标完整（得 ' + brief(a5) + '）')
+  // 复验 P3：裸占位符 workspace_dir=... 不得落进裸值分支当真字符串（tsc_check 案）
+  const a5b = am.buildInvokeAction('tsc_check', 'workspace_dir=...')
+  assert(a5b.args_complete === false && a5b.args.workspace_dir === undefined, '复验：裸 ... 占位不进 args、不标完整（得 ' + brief(a5b) + '）')
+  // 复验 P3：出口注入的必备参须显式披露 injected_args，不得只报 args_complete:true 装齐（test_bridge 案）
+  const a5c = am.buildInvokeAction('test_bridge', 'action="run"')
+  assert(Array.isArray(a5c.injected_args) && a5c.injected_args.includes('workspace_dir'), '复验：injected_args 披露 workspace_dir（得 ' + brief(a5c) + '）')
+  // read_symbol 经典散文 file=/name= → locator 别名映射（schema 参数面）
+  const a6 = am.buildInvokeAction('read_symbol', 'file="src/a.js", name="foo"')
+  assert(a6.args.locator && a6.args.locator.file_path === 'src/a.js' && a6.args.locator.name === 'foo', 'P2 别名：file/name 映射进 locator（得 ' + brief(a6.args) + '）')
+  assert(a6.unknown_args === undefined, 'P2 别名：file/name 不再进 unknown_args（得 ' + brief(a6.unknown_args) + '）')
   const text = 'Apply: rename_symbol(..., dry_run=false).'
   const out = am.sanitizeAdvisory(text)
   assert(/invoke_capability\(name='rename_symbol'/.test(out), 'N03: 文本改写仍走出口形式（得 ' + out + '）')
@@ -239,6 +252,13 @@ assert(existsSync(join(TMP, 'inflight-created.js')) === false, 'D: 未发生副�
   const acts = am.extractInvokeActions('Check: rename_symbol(file="src/a.js", symbol=x, new_name=y)')
   assert(acts.length === 1 && acts[0].args.file === 'src/a.js' && acts[0].args_complete === true, 'N03: 结构化动作可回放（得 ' + brief(acts) + '）')
   assert(typeof acts[0].form === 'string' && /args=/.test(acts[0].form), 'N03: form 带具体 args')
+}
+
+// Tier3：classic 裸错误经 invoke 后带 code 别名（tsc_check 无 tsconfig 返回 {error:'no_tsconfig'} 无 code）
+{
+  const tscRes = await inv({ workspace_dir: TMP, name: 'tsc_check', args: {} })
+  const inner = tscRes && tscRes.result ? tscRes.result : {}
+  assert(inner.error === 'no_tsconfig' && inner.code === 'no_tsconfig', 'Tier3 invoke 后 classic 错误补 code 别名（得 ' + JSON.stringify(inner) + '）')
 }
 
 console.log('=== test-invoke-safety: ' + pass + ' passed, ' + fail + ' failed ===')

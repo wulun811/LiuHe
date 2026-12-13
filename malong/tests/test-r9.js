@@ -302,7 +302,9 @@ console.log('── H10 error normalization ──')
 // ── B8：双 daemon 并发启动竞态（败者退出、pid 文件归胜者） ──
 console.log('── B8 dual daemon startup race ──')
 {
-  const bin = join(MALONG, '..', '..', '..', 'malong-parse', 'target', 'release', 'malong-parse')
+  // 旧路径多上了一层（..×3 → <repo 上三级>/malong-parse/…，不存在）：release 二进制构建得再勤也是
+  // NOT_RUN，「双 daemon 竞态」的回归测试因此从未真正跑过（2026-11-24 daemon 泄漏排查时发现）
+  const bin = join(MALONG, '..', 'malong-parse', 'target', 'release', 'malong-parse')
   if (process.platform === 'win32' || !existsSync(bin)) {
     // 第三轮 Windows 复验：旧实现此处 pass++（假绿）——本地无 release binary / Windows 无 UDS 语义时显式 not_run
     markNotRun(`B8 双 daemon 竞态（${process.platform === 'win32' ? 'Windows 无 UDS 语义' : 'release binary 未构建'}）`, 4)
@@ -356,6 +358,7 @@ console.log('── B8 dual daemon startup race ──')
     await new Promise(r => setTimeout(r, 500))
     try { rmSync(sock, { force: true }) } catch {}
     try { rmSync(`${sock}.pid`, { force: true }) } catch {}
+    try { rmSync(`${sock}.lock`, { force: true }) } catch {} // 单实例锁文件（malong-parse 0.3.40+）：daemon 退出时有意不删（unlink 会让 flock 失效），测试自己收
   }
 }
 

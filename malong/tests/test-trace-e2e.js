@@ -134,6 +134,9 @@ try {
       assert(entries.some(e => e.phase === 'finished'), '② 有 finished 事件')
       const call = entries.find(e => e.phase === 'finished')
       assert(typeof call.latency_ms === 'number', `② finished 带 latency_ms（得 ${call?.latency_ms}）`)
+      assert(call.trace_schema_version === 3, `② trace_schema_version=3（得 ${call.trace_schema_version}）`)
+      assert(typeof call.mcp_text_chars === 'number' && call.mcp_text_chars > 0, `② mcp_text_chars 可见（得 ${call.mcp_text_chars}）`)
+      assert(typeof call.server_json_chars === 'number' && call.server_json_chars > 0, `② server_json_chars 可见（得 ${call.server_json_chars}）`)
       assert('outcome' in call && 'effect' in call && 'verification' in call, '② 三态字段齐备')
       // next_action 只可能是工具名或 null（不得带 args/路径）
       if (call.next_action != null) {
@@ -146,9 +149,11 @@ try {
       assert(!raw.includes(base), '③ 状态目录绝对路径没被写进轨迹')
       assert(!raw.includes('SHOULD-NOT-APPEAR'), '③ 变量值没被写进轨迹')
       // 结构：只有白名单字段
-      const allowed = new Set(['v', 'ts', 'session', 'call_id', 'parent_call_id', 'tool', 'phase', 'latency_ms',
-        'outcome', 'effect', 'state_commit', 'verification', 'next_action', 'next_action_basis',
-        'error_code', 'output_chars', 'truncated'])
+      const allowed = new Set(['v', 'ts', 'session', 'session_source', 'call_id', 'parent_call_id', 'tool', 'phase', 'latency_ms',
+        'trace_schema_version', 'product_version', 'build', 'build_commit', 'build_id', 'build_dirty', 'artifact_hash', 'build_info_source', 'build_bridge_hash', 'build_parser_hash', 'build_parser_version', 'host', 'interface', 'graph_version', 'process_instance', 'host_session', 'host_session_source', 'timings',
+        'outcome', 'effect', 'derived_effect', 'state_commit', 'verification', 'verification_kind', 'readback',
+        'next_action', 'next_action_optional', 'next_action_basis',
+        'error_code', 'output_chars', 'server_json_chars', 'mcp_text_chars', 'mcp_text_bytes', 'host_visible_chars', 'truncated'])
       const extra = Object.keys(call).filter(k => !allowed.has(k))
       assert(extra.length === 0, `③ 无白名单外字段（多出 ${JSON.stringify(extra)}）`)
     } finally {

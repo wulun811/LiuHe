@@ -20,6 +20,7 @@
       "preserve_decorators": { "type": "boolean", "description": "replace_symbol: keep decorators (default true)." },
       "safety": { "type": "object", "description": "Validation gate: {profile: standard|strict|fast, block_on_validation_error: boolean}." },
       "allow_unsafe_no_base": { "type": "boolean", "description": "Force write without a prior file-level read (default false; gate)." },
+      "allow_protected_path": { "type": "boolean", "description": "Confirm protected-path write." },
       "expected_state_revision": { "type": "integer", "description": "Optimistic guard." },
       "request_id": { "type": "string", "description": "Idempotency key." }
     },

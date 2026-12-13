@@ -10,13 +10,24 @@ import { intentHints } from '../../workflow/capability-catalog.js'
 import { detectEntryPoints, reproBoundary, docCoverage } from '../../workflow/orient.js'
 import { normalizeSearchTerms } from '../../search-terms.js'
 import { parseMalongignore } from '../../file-collector.js'
+import { doctorCommand } from '../../index-db-diagnostics.js'
 
 // P3：检索 MISS 本地日志（opt-in、默认 off；trace 刻意不记查询词，见 TRACE-GUIDE §9）
 import { logSearchMiss } from '../../search-log.js'
 
 const ROUTE_ENUM = new Set(['understand', 'change', 'diagnose', 'review', 'maintain', 'document', 'isolate', 'system'])
 
+// 0.7.2 复验 P3：target 回显的 locator 字段名与全仓统一为 file_path/name（入参 target.file/symbol 只作别名在此归一，
+// 存储与载荷哈希仍用调用方原始 target，不动已落盘任务的幂等比较）。
+function normalizeTargetLocator(target) {
+  const l = { ...(target || {}) }
+  if (typeof l.file === 'string') { if (typeof l.file_path !== 'string') l.file_path = l.file; delete l.file }
+  if (typeof l.symbol === 'string') { if (typeof l.name !== 'string') l.name = l.symbol; delete l.symbol }
+  return l
+}
+
 export async function handle(args, context) {
+  const _t0 = Date.now()
   const { codeIndexService } = context
   const workspaceDir = args?.workspace_dir
   if (typeof workspaceDir !== 'string' || !workspaceDir) {
@@ -74,13 +85,21 @@ export async function handle(args, context) {
     : inferRouteDetailed(goal)
   const route = routeInfo.route
 
+  const _tBeforeIndex = Date.now()
   let indexInfo
   try {
     indexInfo = await ensureIndexed(codeIndexService, workspaceDir)
   } catch (e) {
-    return makeError('index_failed', `Indexing failed: ${e.message}`, /malong-parse binary not found/.test(String(e.message)) ? 'Install malong-parse or set MALONG_PARSE_BIN (searched locations are listed in the message), then retry.' : 'Check the workspace is readable, or reindex with the reindex tool.')
+    try { codeIndexService.noteIndexError?.(e, workspaceDir) } catch {}
+    // makeError 的第三参是对象（旧调用传了字符串，被 spread 成 "0","1"… 数字键，建议丢失）
+    return makeError('index_failed', `Indexing failed: ${e.message}`, {
+      suggestion: /malong-parse binary not found/.test(String(e.message))
+        ? 'Install malong-parse or set MALONG_PARSE_BIN (searched locations are listed in the message), then retry.'
+        : 'The message names the failing stage + DB path + SQLite extended code. Diagnose: ' + doctorCommand(workspaceDir) + '; fallback: MALONG_INDEX_SQLITE_PROFILE=compat, then MALONG_INDEX_BACKEND=sqljs.',
+    })
   }
 
+  const _tIndex = Date.now()
   let candidates = []
   const scanState = {}
   try {
@@ -88,6 +107,7 @@ export async function handle(args, context) {
   } catch {
     candidates = []
   }
+  const _tCandidates = Date.now()
   // R4（0.5.14 复审修复）：文件级目标直达——显式 target.file 存在且可读时，首屏第一动作就是读该文件；
   // 「没有目标符号」≠「没有目标文件」（Markdown/配置/无符号脚本同样是明确目标；
   // 原 007/067：中文 document 任务给了 README.md 却退到结构浏览，响应 43.7k/45.7k 字符且建议读无关代码文件）。
@@ -131,8 +151,8 @@ export async function handle(args, context) {
     .map(c => ({ file_path: c.file_path, name: c.name, kind: c.kind || null, rank_reason: c.rank_reason || null, note: 'test/fixture path — kept visible; ranked after production candidates' }))
   const lowConfidence = conf?.level === 'low'
   const confidenceNote = lowConfidence
-    ? 'Candidates are LOW-CONFIDENCE: the strongest hits are test/fixture (or weak generic) matches, not evidence that they are the target. ' + (conf?.best_production ? 'Best production candidate: ' + conf.best_production.file + '::' + conf.best_production.name + '.' : 'No production candidate scored a strong match.') + ' Refine with target={file|symbol} or backticked identifiers.'
-    : (conf?.level === 'medium' ? 'Medium confidence: the top hit is a production path but the match is generic/substring — verify it is the right target.' : null)
+    ? 'Candidates are LOW-CONFIDENCE: the strongest hits are test/fixture (or weak generic) matches, not evidence that they are the target. ' + (conf?.best_production ? 'Best production candidate: ' + conf.best_production.file + '::' + conf.best_production.name + '.' : 'No production candidate scored a strong match.') + (conf?.hypothesis_only_top ? ' It matched only via search_terms hypotheses, not the goal wording.' : '') + ' Refine with target={file|symbol} or backticked identifiers.'
+    : (conf?.level === 'medium' ? 'Medium confidence: the top hit is a production path but the match is generic/substring — verify it is the right target.' + (conf?.hypothesis_only_top ? ' It matched only via search_terms hypotheses, not the goal wording.' : '') : null)
 
   const task = {
     task_id,
@@ -164,6 +184,7 @@ export async function handle(args, context) {
 
   // R4：显式文件目标直达时不展开 impact 导航（入口预算；按需 code_query(mode="impact")）
   const nav = (top.length && !directRead) ? await impactOf(codeIndexService, top[0], 6) : null
+  const _tNav = Date.now()
   // R4：显式文件目标直达时不再展开结构/导航（入口预算）；结构按需用 code_query(mode="outline"|"map") 展开
   const needStructure = !directRead && (route === 'system' || route === 'document' || top.length === 0)
   // R16（真机试用 F2）：入口点探测现在会下探一层子包（liuhe/malong/package.json）；
@@ -175,6 +196,7 @@ export async function handle(args, context) {
     : null
   const structModules = structure?.modules || []
   const structErrors = structure?.errors || []
+  const _tStruct = Date.now()
   // 8-A（2026-10-07 专家复测 §1）：零候选不再只给 <path> 模板——从结构概览挑真实文件/符号给出可调用下一步
   // 9-A（2026-10-07 专家 Lite 建议）：按信息价值排序（入口点>业务目录>文档；噪声降权），并附紧凑仓库地图
   const zeroGuidance = (!directRead && top.length === 0)
@@ -208,7 +230,7 @@ export async function handle(args, context) {
     orientation = { kind: 'document', coverage: docCoverage(workspaceDir, structModules) }
   }
   const summaryParts = [`Task accepted (route=${route}).`]
-  if (top.length) summaryParts.push(`${top.length} candidate symbol(s); top = ${top[0].file_path}::${top[0].name}.`)
+  if (top.length) summaryParts.push(candidatesTruncated ? `Top candidate = ${top[0].file_path}::${top[0].name}.` : `${top.length} candidate symbol(s) considered; top = ${top[0].file_path}::${top[0].name}.`)
   if (candidatesTruncated) summaryParts.push('Showing top ' + top.length + ' of ' + candidatesTotal + ' candidate symbol(s) — ' + (candidatesTotal - top.length) + ' more exist; narrow with target={file|symbol} or search_terms to surface them.')
   if (nav) summaryParts.push(`Impact of top candidate: ${nav.caller_count?.direct || 0} direct + ${nav.caller_count?.indirect || 0} indirect caller(s), risk=${nav.risk_level || 'n/a'}.`)
   if (structModules.length) summaryParts.push(`Repo structure: ${structModules.length} module(s)${structErrors.length ? ` (${structErrors.length} unreadable)` : ''}.`)
@@ -292,8 +314,25 @@ export async function handle(args, context) {
     })
   }
 
+  const _tObs = Date.now()
   const observation = {
     summary: summaryParts.join(' '),
+    // A03：先测量再优化。总时长与已知阶段分开；nav/structure 单独计量后 other 只剩回执构造。
+    timings: {
+      total_ms: _tObs - _t0,
+      // D17：init（参数校验/去重）与 index 分开；index_ms 保留旧口径（init+index），
+      // 新口径用 index_only_ms，避免历史消费者把两段混在一起。
+      init_ms: _tBeforeIndex - _t0,
+      index_ms: _tIndex - _t0,
+      index_only_ms: _tIndex - _tBeforeIndex,
+      scan_ms: scanState.timings?.content_ms ?? null,
+      candidates_ms: _tCandidates - _tIndex,
+      candidate_rank_ms: scanState.timings?.symbols_rank_ms ?? null,
+      nav_ms: _tNav - _tCandidates,
+      structure_ms: _tStruct - _tNav,
+      other_ms: _tObs - _tStruct,
+      payload_ms: null,
+    },
     // 中文检索 P0（专家 2026-10-31 方案 §9）：原查询守恒——在说「找到了」之前，
     // 先把「原话里到底有哪些可检索的 ASCII 标识符」摆出来；search_terms 只标为调用方假设，
     // 不得把自己的扩展词包装成「用户原词命中」。
@@ -316,13 +355,13 @@ export async function handle(args, context) {
     })(),
     ...(routeNote ? { route_source: routeInfo.source, route_evidence: routeInfo.evidence || null, route_note: routeNote } : {}),
     scope: top.map(c => `${c.file_path}::${c.name}`),
-    target: target ? { locator: target } : null,
+    target: target ? { locator: normalizeTargetLocator(target) } : null,
     ...(fileTarget ? { target_file: fileTarget } : {}),
     candidates: top,
     ...(conf ? { candidates_confidence: conf.level } : {}),
     ...(confidenceNote ? { candidates_note: confidenceNote } : {}),
     ...(testPathCandidates.length ? { test_path_candidates: testPathCandidates } : {}),
-    ...(candidatesTruncated ? { candidates_total: candidatesTotal, candidates_truncated: true } : {}),
+    ...(candidatesTruncated ? { candidates_total: candidatesTotal, candidates_shown: top.length, candidates_truncated: true } : {}),
     ...(nav ? { navigation: nav } : {}),
     ...(structModules.length ? { structure: structModules } : {}),
     ...(browseSample?.sampling ? { structure_sampling: browseSample.sampling } : {}),
@@ -362,13 +401,13 @@ export async function handle(args, context) {
     { name: 'structure_symbols', apply: (o) => { if (Array.isArray(o.observation?.structure)) o.observation.structure = o.observation.structure.slice(0, 8).map(m => ({ file: m.file, symbols: (m.symbols || []).slice(0, 2) })) } },
     { name: 'content_scan_detail', apply: (o) => { const c = o.observation?.content_scan; if (c) o.observation.content_scan = { files_scanned: c.files_scanned, files_considered: c.files_considered, truncated: c.truncated, omitted_detail: true } } },
     { name: 'file_groups', apply: (o) => { if (Array.isArray(o.observation?.file_groups)) { o.observation.file_groups_omitted = o.observation.file_groups.length; delete o.observation.file_groups; delete o.observation.unique_candidate_files } } },
-    { name: 'candidates', apply: (o) => { const c = o.observation?.candidates; if (Array.isArray(c) && c.length > 3) { o.observation.candidates_total = o.observation.candidates_total || c.length; o.observation.candidates = c.slice(0, 3); o.observation.candidates_truncated = true } } },
+    { name: 'candidates', apply: (o) => { const c = o.observation?.candidates; if (Array.isArray(c) && c.length > 3) { o.observation.candidates_total = o.observation.candidates_total || c.length; o.observation.candidates = c.slice(0, 3); o.observation.candidates_shown = o.observation.candidates.length; o.observation.candidates_truncated = true } } },
     { name: 'next_candidates', apply: (o) => { const c = o.observation?.next_candidates; if (Array.isArray(c) && c.length > 2) o.observation.next_candidates = c.slice(0, 2) } },
     { name: 'scan_warnings', apply: (o) => { const w = o.observation?.scan_warnings; if (Array.isArray(w) && w.length > 2) { o.observation.scan_warnings_omitted = w.length - 2; o.observation.scan_warnings = w.slice(0, 2) } } },
     // N1（2026-10-19 专家 012）：精确 target 首屏仍超 6000——先削重复/辅助信息，
     // 不删安全/失败/恢复字段与版本锚点；计数仍由 fitVisibleBudget 在最终序列化上收敛。
     { name: 'next_step_duplicate', apply: (o) => { if (o.next_action && typeof o.next_step === 'string') { o.next_step_omitted = 'same as next_action (entry budget)'; delete o.next_step } } },
-    { name: 'candidates_top1', apply: (o) => { const c = o.observation?.candidates; if (Array.isArray(c) && c.length > 1) { o.observation.candidates_total = o.observation.candidates_total || c.length; o.observation.candidates = c.slice(0, 1); o.observation.candidates_truncated = true } } },
+    { name: 'candidates_top1', apply: (o) => { const c = o.observation?.candidates; if (Array.isArray(c) && c.length > 1) { o.observation.candidates_total = o.observation.candidates_total || c.length; o.observation.candidates = c.slice(0, 1); o.observation.candidates_shown = o.observation.candidates.length; o.observation.candidates_truncated = true } } },
     { name: 'summary', apply: (o) => { const s = o.observation?.summary; if (typeof s === 'string' && s.length > 420) o.observation.summary = s.slice(0, 400).replace(/[ ,;]+$/, '') + ' … (summary truncated by the entry budget; see observation fields + next_action)' } },
     { name: 'scope', apply: (o) => { const s = o.observation?.scope; if (Array.isArray(s) && s.length > 8) { o.observation.scope_total = s.length; o.observation.scope = s.slice(0, 8) } } },
     { name: 'capability_hints', apply: (o) => { if (Array.isArray(o.capability_hints) && o.capability_hints.length > 1) { o.capability_hints = o.capability_hints.slice(0, 1); o.capability_hints_omitted = true } } },
@@ -385,7 +424,7 @@ export async function handle(args, context) {
     { name: 'file_target_scope', apply: (o) => { const s = o.observation?.scope; if (Array.isArray(s) && s.length) { o.observation.scope_total = o.observation.scope_total || s.length; o.observation.scope_folded = 'entry budget: candidate scope list folded (target.file + next_action carry the read target); use code_query(mode="search") for candidate paths'; delete o.observation.scope } } },
     // observation.target 的 locator 与 target_file.file、next_action.args.locator 逐字重复——不是独立事实
     { name: 'file_target_target_dup', apply: (o) => { const t = o.observation?.target; if (t && t.locator) { o.observation.target_omitted = 'entry budget: duplicate of target_file.file + next_action locator'; delete o.observation.target } } },
-    { name: 'file_target_candidates_fold', apply: (o) => { const c = o.observation?.candidates; if (Array.isArray(c) && c.length) { o.observation.candidates_total = o.observation.candidates_total || c.length; o.observation.candidates_folded = 'entry budget: candidates are not the target here (target.file is explicit) — query code_query(mode="search") with search_terms if you need alternatives'; delete o.observation.candidates } } },
+    { name: 'file_target_candidates_fold', apply: (o) => { const c = o.observation?.candidates; if (Array.isArray(c) && c.length) { o.observation.candidates_total = o.observation.candidates_total || c.length; o.observation.candidates_shown = 0; o.observation.candidates_folded = 'entry budget: candidates are not the target here (target.file is explicit) — query code_query(mode="search") with search_terms if you need alternatives'; delete o.observation.candidates } } },
     // target_note 是「target 只是亲和提示」的通用说明；显式文件已直达，保留它会误导（且占 139 字符）
     { name: 'file_target_note', apply: (o) => { if (typeof o.observation?.target_note === 'string') { o.observation.target_note_omitted = 'target.file is read directly (anchor caveat not applicable)'; delete o.observation.target_note } } },
     { name: 'file_target_summary', apply: (o) => { const s = o.observation?.summary; if (typeof s === 'string' && s.length > 240) o.observation.summary = s.slice(0, 220).replace(/[ ,;]+$/, '') + ' … (summary truncated; target_file + next_action carry the decision)' } },
@@ -458,5 +497,26 @@ export async function handle(args, context) {
     },
   })
   // H02/R4：入口可见文本预算（显式文件目标 6000 / 一般定位入口 12000）——超预算逐级降级，截断显式可展开
-  return fitVisibleBudget(out, directRead ? CODE_TASK_FILE_TARGET_BUDGET : CODE_TASK_GENERAL_BUDGET, steps, overSuggestion ? { overSuggestion } : {})
+  const finalOut = fitVisibleBudget(out, directRead ? CODE_TASK_FILE_TARGET_BUDGET : CODE_TASK_GENERAL_BUDGET, steps, overSuggestion ? { overSuggestion } : {})
+  // D17：payload 从 observation 完成到最终（含预算降级/序列化前）的构造开销；
+  // total_ms 是入口端到端，分段可能重叠，报告时不得相加。
+  const _tPayload = Date.now()
+  if (finalOut?.observation?.timings) {
+    finalOut.observation.timings.payload_ms = _tPayload - _tObs
+    finalOut.observation.timings.total_ms = _tPayload - _t0
+    // D17 修正：timings 是预算计算之后才写入的；若已经生成 visible_char_budget，
+    // 必须把 actual 重新收敛到最终串长度，否则「声明 actual = 最终可见长度」会差几个字符。
+    const vb = finalOut.observation.visible_char_budget
+    if (vb) {
+      let prev = -1
+      for (let i = 0; i < 6; i++) {
+        const cur = JSON.stringify(finalOut, null, 2).length
+        vb.actual = cur
+        if (cur === prev) break
+        prev = cur
+      }
+      if (Number.isFinite(vb.limit) && vb.actual > vb.limit) vb.over_budget_after_steps = true
+    }
+  }
+  return finalOut
 }

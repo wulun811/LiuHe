@@ -54,11 +54,18 @@ function makeError(code, message, suggestion) {
 
 function calcArchViolations(source) {
   let violations = 0
+  const details = []
+  const note = (kind, m) => {
+    violations++
+    if (details.length < 10) {
+      details.push({ kind, match: m[0], line: source.slice(0, m.index).split('\n').length })
+    }
+  }
   const globalApi = /(^|\b)(process|global|root|eval|Function)\b/g
-  for (const m of source.matchAll(globalApi)) violations++
+  for (const m of source.matchAll(globalApi)) note('global_api', m)
   const deepMember = /(?:[\w$]+\.){3,}[\w$]+/g
-  for (const m of source.matchAll(deepMember)) violations++
-  return violations
+  for (const m of source.matchAll(deepMember)) note('deep_member_access', m)
+  return { count: violations, details }
 }
 
 // ── 3. blastRadius：危险 API 计数 + 文件大小代理 ──
@@ -192,7 +199,8 @@ export async function handle(args, context) {
   // R22-⑪：全部文本维度基于剥离注释/字符串后的 codeOnly（注释/字符串里的危险 API 名不再误报）
   const codeOnly = stripCommentsAndStrings(source)
   // archViolation：违规数 / 5
-  const archRaw = calcArchViolations(codeOnly)
+  const archInfo = calcArchViolations(codeOnly)
+  const archRaw = archInfo.count
   const archScore = Math.min(1, archRaw / 5)
   // blastRadius：危险 API + 文件大小
   const br = calcBlastRadius(codeOnly)
@@ -203,7 +211,7 @@ export async function handle(args, context) {
 
   const dimensions = {
     techDebt: { value: Math.round((1 - techDebt) * 100) / 100, rawCyclomatic: cyc, rawCognitive: cog },
-    archViolation: { value: Math.round((1 - archScore) * 100) / 100, rawViolations: archRaw },
+    archViolation: { value: Math.round((1 - archScore) * 100) / 100, rawViolations: archRaw, details: archInfo.details },
     blastRadius: { value: Math.round((1 - br.score) * 100) / 100, rawDangerousAPIs: br.dangerousCount },
     overEngineering: { value: Math.round((1 - oe) * 100) / 100, rawNestingDepth: nesting },
     paradigmFit: pfData,

@@ -18,41 +18,45 @@ const DOTENV_RE = /^\.env(?:\.|$)/
 // r23-fix: 安全扫描盲区——.env 无扩展名且以点开头被跳过，而恰恰是密钥最集中的文件
 
 const PATTERNS = [
-  { id: 'eval', severity: 'high', category: 'code-injection', re: /\beval\s*\(/g, msg: 'eval() 允许任意代码执行，存在注入风险' },
-  { id: 'Function-ctor', severity: 'high', category: 'code-injection', re: /\bnew\s+Function\s*\(/g, msg: 'Function 构造函数存在代码注入风险' },
-  { id: 'exec-cmd', severity: 'high', category: 'command-injection', re: /(?<![\w.])(exec|execSync|execFileSync)\s*\([^)]*\+/g, msg: 'exec 中拼接字符串可能导致命令注入' }, // r27: (?<![\w.]) 排除 RegExp.exec 成员调用（pathRe.exec(a+b) 误报），保留独立 exec( 注入形态
-  { id: 'exec-cmd-member', severity: 'high', category: 'command-injection', re: /\b(?:child_process|childProcess|cp|proc|shell)\s*\.\s*(exec|execSync|execFile|execFileSync|spawn|spawnSync)\s*\([^)]*\+/g, msg: 'child_process.exec 中拼接字符串可能导致命令注入' }, // r54(P1): r27 的 (?<![\w.]) 同时放过了 child_process.exec(cmd+x) 这一最常见注入形态——按命令模块接收者名单补成员调用分支（不误伤 RegExp.exec）
+  { id: 'eval', severity: 'high', category: 'code-injection', re: /\beval\s*\(/g, msg: 'eval() allows arbitrary code execution (injection risk)' },
+  { id: 'Function-ctor', severity: 'high', category: 'code-injection', re: /\bnew\s+Function\s*\(/g, msg: 'Function constructor allows code injection' },
+  { id: 'exec-cmd', severity: 'high', category: 'command-injection', re: /(?<![\w.])(exec|execSync|execFileSync)\s*\([^)]*\+/g, msg: 'string concatenation in exec may allow command injection' }, // r27: (?<![\w.]) 排除 RegExp.exec 成员调用（pathRe.exec(a+b) 误报），保留独立 exec( 注入形态
+  { id: 'exec-cmd-member', severity: 'high', category: 'command-injection', re: /\b(?:child_process|childProcess|cp|proc|shell)\s*\.\s*(exec|execSync|execFile|execFileSync|spawn|spawnSync)\s*\([^)]*\+/g, msg: 'string concatenation in child_process.exec may allow command injection' }, // r54(P1): r27 的 (?<![\w.]) 同时放过了 child_process.exec(cmd+x) 这一最常见注入形态——按命令模块接收者名单补成员调用分支（不误伤 RegExp.exec）
   // r12: C1 血泪教训——旧规则只认 `+` 拼接，模板字符串 ${} 插值与 $() 命令替换完全不匹配（执行路径全漏）。
   // 名单排除 execFile/spawn：参数数组不经 shell（安全惯用法），execFile 的注入面只有 shell:true 拼接（独立规则）。
   // (?<![\w.]) 同 r27 排除 RegExp.exec 成员调用（re.exec(`...${x}`) 不误报）。
-  { id: 'exec-cmd-tpl', severity: 'high', category: 'command-injection', re: /(?<![\w.])(?:exec|execSync|execFileSync)\s*\([^)]*\$\{/g, msg: 'exec 模板字符串 ${} 插值——用户输入拼进命令即命令注入' },
-  { id: 'exec-cmd-tpl-member', severity: 'high', category: 'command-injection', re: /\b(?:child_process|childProcess|cp|proc|shell)\s*\.\s*(?:exec|execSync|execFileSync)\s*\([^)]*\$\{/g, msg: 'child_process.exec 模板字符串 ${} 插值——用户输入拼进命令即命令注入' },
-  { id: 'exec-cmd-subst', severity: 'high', category: 'command-injection', re: /(?<![\w.])(?:exec|execSync|execFileSync)\s*\([^)]*\$\(/g, msg: 'exec 含 $() 命令替换——shell 会执行 $(...) 输出，同命令注入面' },
-  { id: 'exec-cmd-subst-member', severity: 'high', category: 'command-injection', re: /\b(?:child_process|childProcess|cp|proc|shell)\s*\.\s*(?:exec|execSync|execFileSync)\s*\([^)]*\$\(/g, msg: 'child_process.exec 含 $() 命令替换——shell 会执行 $(...) 输出' },
-  { id: 'exec-file-shell-concat', severity: 'high', category: 'command-injection', re: /\bexecFile(?:Sync)?\s*\([^)]*\+[^)]*shell:\s*true/g, msg: 'execFile 拼接命令且启用 shell=true——等于 exec 的注入面' },
+  { id: 'exec-cmd-tpl', severity: 'high', category: 'command-injection', re: /(?<![\w.])(?:exec|execSync|execFileSync)\s*\([^)]*\$\{/g, msg: 'exec template-string interpolation — user input in commands means command injection' },
+  { id: 'exec-cmd-tpl-member', severity: 'high', category: 'command-injection', re: /\b(?:child_process|childProcess|cp|proc|shell)\s*\.\s*(?:exec|execSync|execFileSync)\s*\([^)]*\$\{/g, msg: 'child_process.exec template-string interpolation — user input in commands means command injection' },
+  { id: 'exec-cmd-subst', severity: 'high', category: 'command-injection', re: /(?<![\w.])(?:exec|execSync|execFileSync)\s*\([^)]*\$\(/g, msg: 'exec with $() command substitution — the shell executes $(...) output (command injection surface)' },
+  { id: 'exec-cmd-subst-member', severity: 'high', category: 'command-injection', re: /\b(?:child_process|childProcess|cp|proc|shell)\s*\.\s*(?:exec|execSync|execFileSync)\s*\([^)]*\$\(/g, msg: 'child_process.exec with $() command substitution — the shell executes $(...) output' },
+  { id: 'exec-file-shell-concat', severity: 'high', category: 'command-injection', re: /\bexecFile(?:Sync)?\s*\([^)]*\+[^)]*shell:\s*true/g, msg: 'execFile concatenates the command with shell=true — same injection surface as exec' },
   // r12.4: 边界内自查（承诺「exec/spawn 字符串拼接」）——裸 spawn/execFile 命令名（第 1 参）拼接/插值漏网：
   // import { spawn } from 'child_process' 后的 spawn('a'+b) 不在 exec-cmd 名单（仅 exec 三兄弟），
   // exec-cmd-member 只覆盖 child_process.spawn 成员形态。`[^,]*` 限定第 1 参——参数数组（第 2 参起）不经 shell 不误报。
-  { id: 'cmd-name-concat', severity: 'high', category: 'command-injection', re: /(?<![\w.])(?:spawn|spawnSync|execFile)\s*\(\s*[^,]*\+/g, msg: 'spawn/execFile 命令名（第 1 参）拼接——命令路径/名称可被注入（spawn 带 shell 时即命令注入）' },
-  { id: 'cmd-name-tpl', severity: 'high', category: 'command-injection', re: /(?<![\w.])(?:spawn|spawnSync|execFile)\s*\(\s*[^,]*\$\{/g, msg: 'spawn/execFile 命令名（第 1 参）模板插值——命令路径/名称可被注入' },
-  { id: 'spawn-shell', severity: 'high', category: 'command-injection', re: /spawn\s*\([^,]+,\s*[^,]+,\s*{[^}]*shell:\s*true/g, msg: 'spawn 启用 shell=true 可能引入命令注入' },
-  { id: 'sql-concat', severity: 'high', category: 'sql-injection', re: /(SELECT|INSERT|UPDATE|DELETE)\s+.+?['"]\s*\+\s*\w+/gi, msg: 'SQL 字符串拼接可能导致 SQL 注入' }, // r27: 去 s 标志——.+? 不跨行，杜绝散文 update/select 词跨行误配（\s 仍可跨行保住真拼接）
+  { id: 'cmd-name-concat', severity: 'high', category: 'command-injection', re: /(?<![\w.])(?:spawn|spawnSync|execFile)\s*\(\s*[^,]*\+/g, msg: 'spawn/execFile command name (1st arg) built by concatenation — command path/name can be injected (command injection when spawn uses a shell)' },
+  { id: 'cmd-name-tpl', severity: 'high', category: 'command-injection', re: /(?<![\w.])(?:spawn|spawnSync|execFile)\s*\(\s*[^,]*\$\{/g, msg: 'spawn/execFile command name (1st arg) built by template interpolation — command path/name can be injected' },
+  { id: 'spawn-shell', severity: 'high', category: 'command-injection', re: /spawn\s*\([^,]+,\s*[^,]+,\s*{[^}]*shell:\s*true/g, msg: 'spawn with shell=true may allow command injection' },
+  // 复验 P2：spawn-shell 只覆盖三参形态，spawn(cmd,{shell:true}) 两参漏网；execSync(cmd) 裸变量命令旧规则全盲（manifest 却声称覆盖 exec/spawn）。
+  { id: 'shell-true', severity: 'high', category: 'command-injection', re: /\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync)\s*\([^;]{0,200}?shell\s*:\s*true/g, msg: 'child_process call with shell=true — the command string is interpreted by a shell; unsanitized input means command injection' },
+  { id: 'exec-var-cmd', severity: 'high', category: 'command-injection', re: /(?<![\w.])(?:exec|execSync)\s*\(\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*[,)]/g, msg: 'exec/execSync runs a variable command string — if it derives from input, command injection (validate or allowlist the command)' },
+  { id: 'exec-var-cmd-member', severity: 'high', category: 'command-injection', re: /\b(?:child_process|childProcess|cp|proc)\s*\.\s*(?:exec|execSync)\s*\(\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*[,)]/g, msg: 'child_process exec runs a variable command string — if it derives from input, command injection (validate or allowlist the command)' },
+  { id: 'sql-concat', severity: 'high', category: 'sql-injection', re: /(SELECT|INSERT|UPDATE|DELETE)\s+.+?['"]\s*\+\s*\w+/gi, msg: 'SQL string concatenation may allow SQL injection' }, // r27: 去 s 标志——.+? 不跨行，杜绝散文 update/select 词跨行误配（\s 仍可跨行保住真拼接）
   // r9：f-string SQL 注入形态（Python）——SQL 动词在前、{变量} 插值在后（f-string 里 SQL 语句动词必在语句开头）；
   // \b 限定动词词边界防 f"SELECTED {item}" 误报
-  { id: 'sql-fstring', severity: 'high', category: 'sql-injection', re: /f['"][^'"{}]*\b(?:SELECT|INSERT|UPDATE|DELETE|REPLACE)\b[^'"{}]*\{[^}]*\}/g, msg: 'f-string 内插值拼进 SQL——SQL 注入形态' },
-  { id: 'innerHTML', severity: 'medium', category: 'xss', re: /\.innerHTML\s*=/g, msg: 'innerHTML 可导致 XSS，建议用 textContent 或 safe DOM API' },
-  { id: 'dangerouslySet', severity: 'medium', category: 'xss', re: /dangerouslySetInnerHTML/g, msg: 'dangerouslySetInnerHTML 可导致 XSS' },
-  { id: 'fs-unlink-sync', severity: 'medium', category: 'file-access', re: /fs\.(unlinkSync|rmSync|rmdirSync)\s*\(/g, msg: '同步删除大文件会阻塞事件循环' },
-  { id: 'process-exit', severity: 'medium', category: 'stability', re: /\bprocess\.exit\s*\(/g, msg: 'process.exit() 硬终止进程，应使用错误返回' },
-  { id: 'crypto-md5', severity: 'low', category: 'crypto', re: /crypto\.createHash\s*\(\s*['"]md5['"]\s*\)/gi, msg: 'MD5 不适合安全哈希，推荐 SHA-256' },
-  { id: 'jwt-hardcoded', severity: 'high', category: 'secrets', re: /jwt\.sign\s*\([^,]+,\s*['"][a-zA-Z0-9_\-]{8,}['"]/g, msg: 'JWT secret 硬编码在代码中，应使用环境变量' },
-  { id: 'password-hardcode', severity: 'high', category: 'secrets', re: /password\s*[=:]\s*['"][^'"]{4,}['"]/gi, msg: '密码硬编码在代码中' },
-  { id: 'api-key-hardcode', severity: 'high', category: 'secrets', re: /(api[_-]?key|apikey|secret|token)\s*[=:]\s*['"][a-zA-Z0-9_\-]{8,}['"]/gi, msg: 'API key/secret/token 硬编码在代码中' },
-  { id: 'allow-all-cors', severity: 'medium', category: 'cors', re: /(Access-Control-Allow-Origin|origin)\s*[=:]\s*['"]\*['"]/gi, msg: 'CORS 设置为 * 允许所有域访问' },
-  { id: 'no-rate-limit', severity: 'low', category: 'dos', re: /app\.(get|post|put|delete|patch)\s*\(['"][^'"]+['"]\s*,\s*(async\s*)?\(/g, msg: '路由缺少速率限制中间件' },
-  { id: 'debug-log', severity: 'low', category: 'info-leak', re: /console\.(log|dir|table)\s*\([^)]*(password|secret|token|key)/gi, msg: '调试日志可能泄露敏感信息' },
-  { id: 'insecure-compare', severity: 'medium', category: 'timing', re: /\b(stored|expected|correct|known|saved|cached|hash|token|secret|password|passwd|api[_-]?key|session)[\w.]*\s*===?\s*(?![A-Za-z_$]*\b(?:null|undefined|true|false|NaN)\b)[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*(?=\s*[;)}])/g, msg: '敏感凭证与变量直接比较——时序攻击形态（右值为字面量/布尔/null 的常量比较合法，不报）' }, // r9：死规则重写——旧形态只匹配字面量||字面量（非时序攻击形态）。新形态：敏感前缀左值 + 非字面量右值（标识符/成员表达式，排除 null/undefined/true/false/NaN）。已知误报：sessionId === req.query.sid 正常会话校验会命中（security 宁可误报，用 suppressed 豁免）。R22-⑦（拷打发现）：后视原要求 `[;)}]\n`（分号/括号/大括号后必须换行）——单行形态 `if (stored === input) { ok() }` / 同行分号 `const a = stored === input; next()` 漏报；去换行要求后单行真形态命中，成员调用右值（`input.map(`）与三元（`?`）经回溯仍不误报（9/9 用例验证）
-  { id: 'no-input-validation', severity: 'medium', category: 'input-validation', re: /\bbody\.[a-zA-Z]+\b(?:\s*\)|\.\s*map|\s*\.\s*forEach)/g, msg: '直接使用请求体未做输入验证' },
+  { id: 'sql-fstring', severity: 'high', category: 'sql-injection', re: /f['"][^'"{}]*\b(?:SELECT|INSERT|UPDATE|DELETE|REPLACE)\b[^'"{}]*\{[^}]*\}/g, msg: 'f-string interpolation spliced into SQL — SQL injection pattern' },
+  { id: 'innerHTML', severity: 'medium', category: 'xss', re: /\.innerHTML\s*=/g, msg: 'innerHTML can lead to XSS; use textContent or a safe DOM API' },
+  { id: 'dangerouslySet', severity: 'medium', category: 'xss', re: /dangerouslySetInnerHTML/g, msg: 'dangerouslySetInnerHTML can lead to XSS' },
+  { id: 'fs-unlink-sync', severity: 'medium', category: 'file-access', re: /fs\.(unlinkSync|rmSync|rmdirSync)\s*\(/g, msg: 'synchronous deletion of large files blocks the event loop' },
+  { id: 'process-exit', severity: 'medium', category: 'stability', re: /\bprocess\.exit\s*\(/g, msg: 'process.exit() hard-terminates the process; return an error instead' },
+  { id: 'crypto-md5', severity: 'low', category: 'crypto', re: /crypto\.createHash\s*\(\s*['"]md5['"]\s*\)/gi, msg: 'MD5 is unsuitable for security hashing; use SHA-256' },
+  { id: 'jwt-hardcoded', severity: 'high', category: 'secrets', re: /jwt\.sign\s*\([^,]+,\s*['"][a-zA-Z0-9_\-]{8,}['"]/g, msg: 'hardcoded JWT secret in code; use an environment variable' },
+  { id: 'password-hardcode', severity: 'high', category: 'secrets', re: /password\s*[=:]\s*['"][^'"]{4,}['"]/gi, msg: 'hardcoded password in code' },
+  { id: 'api-key-hardcode', severity: 'high', category: 'secrets', re: /(?:(api[_-]?key|apikey|secret(?:[_-]?key|[_-]?token)?|token)\s*[=:]\s*['"][a-zA-Z0-9_\-]{8,}['"]|\b(?:sk|rk)-(?:live|test|proj)-[A-Za-z0-9_\-]{8,}|\bAKIA[0-9A-Z]{16})/gi, msg: 'hardcoded API key/secret/token in code' },
+  { id: 'allow-all-cors', severity: 'medium', category: 'cors', re: /(Access-Control-Allow-Origin|origin)\s*[=:]\s*['"]\*['"]/gi, msg: 'CORS set to * allows all origins' },
+  { id: 'no-rate-limit', severity: 'low', category: 'dos', re: /app\.(get|post|put|delete|patch)\s*\(['"][^'"]+['"]\s*,\s*(async\s*)?\(/g, msg: 'route has no rate-limiting middleware' },
+  { id: 'debug-log', severity: 'low', category: 'info-leak', re: /console\.(log|dir|table)\s*\([^)]*(password|secret|token|key)/gi, msg: 'debug logging may leak sensitive information' },
+  { id: 'insecure-compare', severity: 'medium', category: 'timing', re: /\b(stored|expected|correct|known|saved|cached|hash|token|secret|password|passwd|api[_-]?key|session)[\w.]*\s*===?\s*(?![A-Za-z_$]*\b(?:null|undefined|true|false|NaN)\b)[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*(?=\s*[;)}])/g, msg: 'sensitive credential compared directly with a variable — timing-attack pattern (constant comparisons against literals/booleans/null are not reported)' }, // r9：死规则重写——旧形态只匹配字面量||字面量（非时序攻击形态）。新形态：敏感前缀左值 + 非字面量右值（标识符/成员表达式，排除 null/undefined/true/false/NaN）。已知误报：sessionId === req.query.sid 正常会话校验会命中（security 宁可误报，用 suppressed 豁免）。R22-⑦（拷打发现）：后视原要求 `[;)}]\n`（分号/括号/大括号后必须换行）——单行形态 `if (stored === input) { ok() }` / 同行分号 `const a = stored === input; next()` 漏报；去换行要求后单行真形态命中，成员调用右值（`input.map(`）与三元（`?`）经回溯仍不误报（9/9 用例验证）
+  { id: 'no-input-validation', severity: 'medium', category: 'input-validation', re: /\bbody\.[a-zA-Z]+\b(?:\s*\)|\.\s*map|\s*\.\s*forEach)/g, msg: 'request body used directly without input validation' },
 ]
 
 function isTestPath(rel) {
@@ -208,7 +212,12 @@ function scanOne(source, filePath, maxFindings, configIgnore = []) {
     if (findings.length >= maxFindings) { findingsCapped = true; break }
   }
   // .env 专用：KEY=value 无引号格式，通用规则匹配不到
-  if (DOTENV_RE.test(basename(filePath || ''))) {
+  // DSH 体检 P2：模板文件（.env.example/.sample/.template/.dist）里的占位值不是密钥，整文件跳过；
+  // 已知非密钥键（NODE_ENV 等）也不报——真 .env 的凭证类键照报不误伤。
+  const envBase = basename(filePath || '')
+  const isEnvTemplate = /\.(?:example|sample|template|dist)$/i.test(envBase)
+  const NONSECRET_ENV_KEYS = new Set(['NODE_ENV', 'APP_ENV', 'DEBUG', 'LOG_LEVEL', 'TZ', 'HOST', 'PORT'])
+  if (!isEnvTemplate && DOTENV_RE.test(envBase)) {
     // r54(P2): 引号内含空格的密钥（KEY="my secret value"）旧 [^'"\s] 整行漏检——引号值单独分支允许空格
     const envRe = /^[A-Za-z_][A-Za-z0-9_]*=(?:['"][^'"]{8,}['"]|[^'"\s]{8,})\s*$/gm
     let m
@@ -218,10 +227,11 @@ function scanOne(source, filePath, maxFindings, configIgnore = []) {
       // r9：.env 分支同样受 max_findings 钳制（旧实现循环内无计数检查，会超出上限）
       if (findings.length >= maxFindings) { findingsCapped = true; break }
       if (SECRET_RULES_ON_TEST.has('dotenv-secret') && isTestPath(filePath)) continue
+      if (NONSECRET_ENV_KEYS.has(String(m[0].split('=')[0]).trim().toUpperCase())) continue
       const lineNum = s.slice(0, m.index).split('\n').length
       const inlineSup = ignoreMap.get(lineNum)
       if (inlineSup === 'ALL' || (inlineSup instanceof Set && inlineSup.has('dotenv-secret')) || isIgnoredByConfig(filePath, 'dotenv-secret', configIgnore)) { suppressed++; continue }
-      findings.push({ id: 'dotenv-secret', severity: 'high', category: 'secrets', message: '.env 中的密钥可能被提交进仓库，确认已在 .gitignore', line: lineNum, match: m[0].slice(0, 40) })
+      findings.push({ id: 'dotenv-secret', severity: 'high', category: 'secrets', message: 'secrets in .env may be committed to the repository; confirm .env is in .gitignore', line: lineNum, match: m[0].slice(0, 40) })
     }
   }
   // r58: 同规则聚合——同一模式多处命中（如 process.exit() 15 处）不再刷屏 N 条，合并为 1 条 + 计数 + 位置列表（前 5 处）

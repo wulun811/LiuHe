@@ -31,9 +31,16 @@ const GRAPH_TOOLS = ['code_task', 'code_read', 'code_status', 'code_query', 'cod
 //   单工具例外 3,300→3,500B。
 // 2026-10-18（R5 Git 副作用预告）七次上调：code_worktree 描述写清 apply 会提交并更新当前分支（+225B；总额 16,454B）；
 //   总额上调到 16,800B（近上限，再超即再显式审，不静默漂移）。
-const BUDGET_TOTAL = 16800
+// 2026-12-04（graph UX 修复批）八次上调：code_status 公开分页参数 limit/offset（+~260B；实测 16,802B）；
+//   总额上调到 17,100B（预留 ~298B，避免下一次字段扩展无余量）。
+// 2026-12-13（复验#2）九次上调：code_query body 的 locator/locators 进 schema（handler 早已接受，
+//   此前建议指向的字段在 schema 里不存在、照做被 allOf 挡；+~230B，描述已同步压缩对冲）；
+//   总额上调到 17,400B。
+// 2026-12-13（受保护路径确认）十次上调：allow_protected_path 进 code_patch/code_batch/edit_transaction 三写工具
+//   schema（描述已压缩对冲）；单工具例外 code_batch 1800→2000、code_patch/edit_transaction 各 1750；总额 17,400→17,800B。
+const BUDGET_TOTAL = 17800
 // 单工具上限例外（显式债务，不得静默）：code_query 多 mode 扩展 + H03 快速出口说明；code_batch 多 item 形状 + 安全参数。
-const BUDGET_PER_TOOL_EXCEPTIONS = { code_query: 3500, code_batch: 1800 }
+const BUDGET_PER_TOOL_EXCEPTIONS = { code_query: 3500, code_batch: 2000, code_patch: 1750, edit_transaction: 1750 }
 const BUDGET_PER_TOOL = 1700
 
 // 冻结的协议面（2026-10-10 压缩后现值；后续改动必须显式更新本清单 + 同步测试）
@@ -42,16 +49,17 @@ const BUDGET_PER_TOOL = 1700
 const FROZEN = {
   code_task: { params: ['goal', 'request_id', 'route', 'search_terms', 'target', 'workspace_dir'], required: ['workspace_dir', 'goal'] },
   code_read: { params: ['budget_hint', 'expected_state_revision', 'locator', 'mode', 'read_ref', 'task_id', 'workspace_dir'], required: ['workspace_dir', 'task_id'] },
-  code_status: { params: ['task_id', 'workspace_dir'], required: ['workspace_dir'] },
-  code_query: { params: ['budget_hint', 'category', 'cursor', 'depth', 'dir', 'file', 'kind', 'limit', 'line', 'max_tokens', 'mode', 'name', 'new_content', 'options', 'page', 'page_size', 'query', 'rich', 'search_terms', 'symbol', 'workspace_dir'], required: ['workspace_dir', 'mode'] },
+  code_status: { params: ['limit', 'offset', 'task_id', 'workspace_dir'], required: ['workspace_dir'] },
+  // 复验 P3#2：body 的 locator/locators 进 schema（handler 早已接受，此前建议指向的字段在 schema 里不存在、照做被 allOf 挡）
+  code_query: { params: ['budget_hint', 'category', 'cursor', 'depth', 'dir', 'file', 'kind', 'limit', 'line', 'locator', 'locators', 'max_tokens', 'mode', 'name', 'new_content', 'options', 'page', 'page_size', 'query', 'rich', 'search_terms', 'symbol', 'workspace_dir'], required: ['workspace_dir', 'mode'] },
   code_audit: { params: ['action', 'checks', 'expected_state_revision', 'files', 'fingerprint', 'max_findings', 'options', 'reason', 'scope', 'task_id', 'workspace_dir'], required: ['workspace_dir', 'task_id'] },
-  code_batch: { params: ['allow_unsafe_no_base', 'dry_run', 'expected_state_revision', 'policy', 'read_ref', 'request_id', 'safety', 'task_id', 'workspace_dir', 'writes'], required: ['workspace_dir', 'task_id', 'writes'] },
+  code_batch: { params: ['allow_protected_path', 'allow_unsafe_no_base', 'dry_run', 'expected_state_revision', 'policy', 'read_ref', 'request_id', 'safety', 'task_id', 'workspace_dir', 'writes'], required: ['workspace_dir', 'task_id', 'writes'] },
   code_check: { params: ['async', 'checks', 'expected_state_revision', 'request_id', 'run', 'task_id', 'timeout', 'verifier', 'workdir', 'workspace_dir'], required: ['workspace_dir', 'task_id'] },
-  code_control: { params: ['action', 'expected_state_revision', 'goal', 'job_id', 'reason', 'ref', 'route', 'task_id', 'wait_ms', 'workspace_dir'], required: ['workspace_dir', 'task_id', 'action'] },
+  code_control: { params: ['action', 'closure_mode', 'expected_state_revision', 'goal', 'job_id', 'reason', 'ref', 'route', 'task_id', 'wait_ms', 'workspace_dir'], required: ['workspace_dir', 'task_id', 'action'] },
   code_maintain: { params: ['action', 'dry_run', 'expected_state_revision', 'files', 'max_candidates', 'max_per_file', 'proposals', 'request_id', 'task_id', 'workspace_dir'], required: ['workspace_dir', 'task_id'] },
-  code_patch: { params: ['allow_unsafe_no_base', 'boundary', 'content', 'create', 'dry_run', 'edit_mode', 'expected_state_revision', 'locator', 'patch', 'preserve_decorators', 'read_ref', 'request_id', 'safety', 'task_id', 'workspace_dir'], required: ['workspace_dir', 'task_id'] },
+  code_patch: { params: ['allow_protected_path', 'allow_unsafe_no_base', 'boundary', 'content', 'create', 'dry_run', 'edit_mode', 'expected_state_revision', 'locator', 'patch', 'preserve_decorators', 'read_ref', 'request_id', 'safety', 'task_id', 'workspace_dir'], required: ['workspace_dir', 'task_id'] },
   code_worktree: { params: ['action', 'changes', 'dry_run', 'expected_state_revision', 'message', 'request_id', 'task_id', 'timeout', 'verify_cmd', 'workspace_dir'], required: ['workspace_dir', 'task_id'] },
-  edit_transaction: { params: ['action', 'atomic', 'content', 'create', 'dry_run', 'edits', 'expect_sha', 'file', 'file_edits', 'files', 'lines', 'name', 'seq', 'total', 'txn_id', 'workspace_dir'], required: ['workspace_dir', 'action'] },
+  edit_transaction: { params: ['action', 'allow_protected_path', 'atomic', 'content', 'create', 'dry_run', 'edits', 'expect_sha', 'file', 'file_edits', 'files', 'lines', 'name', 'seq', 'total', 'txn_id', 'workspace_dir'], required: ['workspace_dir', 'action'] },
   invoke_capability: { params: ['args', 'name', 'request_id', 'task_id', 'workspace_dir'], required: ['workspace_dir', 'name'] },
 }
 

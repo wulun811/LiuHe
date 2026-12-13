@@ -67,6 +67,14 @@ function detectJsFramework(workspaceDir) {
   return null
 }
 
+function readPackageTestScript(workspaceDir) {
+  try {
+    const pkg = JSON.parse(readFileSync(join(workspaceDir, 'package.json'), 'utf-8'))
+    const s = pkg?.scripts?.test
+    return typeof s === 'string' && s.trim() ? s : null
+  } catch { return null }
+}
+
 function detectFramework(workspaceDir, file) {
   // 10（F2）：有目标文件时按扩展名锁定语言族——旧实现纯按 workspace 根判定，根目录有 pyproject/.venv 时
   // 对 .js 文件也判 pytest → 建议 `python -m pytest x.js`（胡来）。文件扩展名优先于 workspace 探测
@@ -265,13 +273,24 @@ async function handleRun(args, context) {
     }
   }
 
-  const command = buildCommand(framework, safeScope, workspaceDir)
+  let command = buildCommand(framework, safeScope, workspaceDir)
+  let scopeNote = null
+  // 0.7.2 复验 P3：node 项目无 scope 时不再只报错——package.json 有 test 脚本就跑 npm test
+  //（脚本自身含 node --test 与 glob，交由 npm 的 shell 展开；无脚本时保持原报错口径）
+  if (!command && framework === 'node' && safeScope === '.') {
+    const testScript = readPackageTestScript(workspaceDir)
+    if (testScript) {
+      command = 'npm test'
+      scopeNote = 'No file scope given: running package.json "test" script (' + testScript + ') via npm test.'
+    }
+  }
   if (!command) {
     // r48/r54(P2): node 分支只接受文件 scope（node 无法直接跑目录/'.'）——给出明确指引，避免误导性 unsupported
-    const hint = framework === 'node'
-      ? ' For framework=node provide a test file scope (e.g. scope="tests/app.test.js"), or use verify_pipeline() to run the project test script.'
-      : ''
-    return { error: 'unsupported_framework', message: `Framework "${framework}" is not supported for running.${hint}` }
+    // 复验 P3：node 只缺 scope，不是「不支持」——旧文案同句自相矛盾（先说不支持又让给 scope）。
+    if (framework === 'node') {
+      return { error: 'unsupported_framework', scope: safeScope, message: 'Framework "node" runs test files only (node --test <file>) — provide a test file scope, e.g. scope="tests/app.test.js", or omit framework/scope and use verify_pipeline() to run the project test script.' }
+    }
+    return { error: 'unsupported_framework', scope: safeScope, message: `Framework "${framework}" is not supported for running.` }
   }
 
   let rawOutput = ''
@@ -339,6 +358,7 @@ async function handleRun(args, context) {
     action: 'run',
     framework,
     command,
+    ...(scopeNote ? { scope_note: scopeNote } : {}),
     // 0.5.25：解释器透明化——「用哪个 python 跑的」直接写进结果（依赖装在 venv 时排错第一现场）
     ...(framework === 'pytest' ? {
       interpreter: {
@@ -453,14 +473,37 @@ async function handleSuggest(args, context) {
     nextStep = `Run: test_bridge(action="run", scope="${firstFile}")`
   }
 
+  // C05（2026-12-02 专家裁决）：suggest 是只读定位，不是执行。
+  // 候选命令、映射证据、范围完整度、预览意图都显式给出；不自动跑测试，不把语法检查当行为验证。
+  const sources = [...new Set(affectedTests.map(t => t.source).filter(Boolean))]
+  const scopeFiles = testFiles.slice(0, 20)
+  const truncated = affectedTests.length > 30 || testFiles.length > 20
+  const scopeConfidence = affectedTests.length === 0
+    ? 'unknown'
+    : (truncated ? 'partial' : 'complete')
   return {
     action: 'suggest',
     source_file: file,
     symbol: symbol || undefined,
     framework,
+    framework_source: args.framework ? 'explicit' : 'detected',
     affected_tests: affectedTests.slice(0, 30),
     total: affectedTests.length,
     suggested_command: suggestedCommand,
+    command_preview: suggestedCommand,
+    execution: 'preview_only',
+    auto_execute: false,
+    mapping_evidence: {
+      matched_by: sources,
+      call_graph: sources.includes('call_graph'),
+      convention: sources.includes('convention'),
+      import_reverse_lookup: sources.includes('import'),
+      scope_files: scopeFiles,
+      scope_files_omitted: Math.max(0, testFiles.length - scopeFiles.length),
+      scope_confidence: scopeConfidence,
+      ...(scopeConfidence !== 'complete' ? { scope_note: scopeConfidence === 'unknown' ? 'No test candidate was found by the available mapping layers; this is not proof that no test exists.' : 'Candidate list was truncated; scope is partial. Run test_bridge(action="discover") or find_tests for more candidates before treating the command as complete.' } : {}),
+    },
+    note: 'Preview only: this action does not execute tests. To run, call test_bridge(action="run", scope=...) explicitly; do not treat syntax checks as behavior tests.',
     next_step: nextStep,
   }
 }
@@ -539,9 +582,17 @@ async function handleDiscover(args, context) {
     action: 'discover',
     source_file: file,
     framework,
+    framework_source: args.framework ? 'explicit' : 'detected',
     tests: tests.slice(0, 50),
     total: tests.length,
     search_methods: searchMethods,
+    execution: 'preview_only',
+    auto_execute: false,
+    mapping_evidence: {
+      matched_by: searchMethods,
+      scope_confidence: tests.length === 0 ? 'unknown' : (tests.length > 50 ? 'partial' : 'complete'),
+      ...(tests.length === 0 ? { scope_note: 'No test candidate was found by the available mapping layers; this is not proof that no test exists.' } : {}),
+    },
     coverage_hint: coverageHint,
     next_step: nextStep,
   }

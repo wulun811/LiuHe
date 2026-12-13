@@ -151,6 +151,15 @@ console.log('\u2500\u2500 R22-⑪ 3 \u5206\u6863\u4fee\u590d\u9501\u5b9a \u2500\
   assert((rGpA.violations || []).filter(v => v.rule === 'no-bare-except').length === 1, `单引号内三连不污染、真裸 except 仍报（得 ${JSON.stringify(rGpA.violations)}）`)
   assert((rGpB.violations || []).filter(v => v.rule === 'no-bare-except').length === 0, `docstring 内 except 文本不误报`)
   assert(!JSON.stringify(rGpE.warnings || []).includes('unsupported_language'), `空文件不报 unsupported_language（得 ${JSON.stringify(rGpE.warnings)}）`)
+  // Tier3：no-eval 建议按语言给（JS 不推 ast.literal_eval）
+  writeFileSync(join(ws, 'eval.js'), 'const x = eval(input)\n')
+  writeFileSync(join(ws, 'eval.py'), 'x = eval(input)\n')
+  const rGpJs = await gp.handle({ workspace_dir: ws, file: 'eval.js' }, { langParserService: langParser })
+  const rGpPy = await gp.handle({ workspace_dir: ws, file: 'eval.py' }, { langParserService: langParser })
+  const sugJs = (rGpJs.violations || []).find(v => v.rule === 'no-eval')?.suggestion || ''
+  const sugPy = (rGpPy.violations || []).find(v => v.rule === 'no-eval')?.suggestion || ''
+  assert(sugJs.includes('JSON.parse') && !sugJs.includes('ast.literal_eval'), `Tier3 JS eval 建议给 JSON.parse（得 ${sugJs}）`)
+  assert(sugPy.includes('ast.literal_eval'), `Tier3 Python eval 建议给 ast.literal_eval（得 ${sugPy}）`)
   // code-quality: 注释-only 0 违规 + 非代码 paradigmFit applicable=false
   writeFileSync(join(ws, 'comments.js'), '// eval is dangerous\n// process.exit here\n/* Function ctor */\n')
   writeFileSync(join(ws, 'doc.md'), '# title\ntext\n')

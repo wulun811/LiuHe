@@ -111,6 +111,10 @@
         "type": "boolean",
         "description": "Bypass base_version requirement for all writes (audited)."
       },
+      "allow_protected_path": {
+        "type": "boolean",
+        "description": "Confirm protected-path writes for all writes (node_modules/.env/...; first attempt blocks with confirm_required)."
+      },
       "safety": {
         "type": "object",
         "properties": {

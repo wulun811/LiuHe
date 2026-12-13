@@ -55,5 +55,12 @@ assert((r.truncated || false) === false, `恰好100干净 应 truncated=false（
 r = await run(50, false)
 assert((r.truncated || false) === false, `50 个 应 truncated=false（得 ${r.truncated}）`)
 
+// Tier3：0 个 mock 时不得结论 in sync
+{
+  const r0 = await run(0, false)
+  assert(r0.summary && r0.summary.total_mocks_checked === 0, `Tier3 零 mock 前提（得 ${JSON.stringify(r0.summary)}）`)
+  assert(typeof r0.next_step === 'string' && r0.next_step.includes('No mocks found'), `Tier3 零检查不报 in sync（得 ${r0.next_step}）`)
+}
+
 console.log(`== test-mock-syncer-truncation: ${pass} passed, ${fail} failed ==`)
 process.exit(fail > 0 ? 1 : 0)

@@ -81,7 +81,7 @@ export function summarizeCommentScan(result, meta = {}) {
 export function commentZeroHitNextStep(scan) {
   const s = scan || {}
   if (s.performed !== true) {
-    return `No matches. Comments were NOT scanned for this query (${s.reason || 'skipped'}) — the comment scan only runs for CJK queries or when symbol search returns nothing. Try references(symbol=...) with one exact identifier, or reindex if the workspace changed.`
+    return `No matches. Comments were NOT scanned for this query (${s.reason || 'skipped'}) — the comment scan runs for CJK queries, when symbol search returns nothing, or when no hit covers the whole query. Try references(symbol=...) with one exact identifier, or reindex if the workspace changed.`
   }
   if (s.reason === 'scan_failed') {
     return `No matches. The comment scan FAILED (${s.error || 'unknown error'}) — treat this as UNKNOWN, not as "the concept is absent". Try references(symbol=...) with one exact identifier, or reindex if the workspace changed.`
@@ -117,6 +117,10 @@ export async function handle(args, context) {
   }
   if (!query || typeof query !== 'string') {
     return makeError('missing_parameter', 'query is required', 'Provide a natural-language or symbol query.')
+  }
+  // Tier3：不存在的工作区是 invalid_input，不是「未索引」
+  if (!existsSync(workspaceDir)) {
+    return makeError('invalid_input', `workspace_dir not found: ${workspaceDir}`, 'Pass an existing absolute project root path.')
   }
 
   const dbPath = join(getWorkspaceDir(workspaceDir), 'code-index.db')
@@ -179,7 +183,10 @@ export async function handle(args, context) {
     let commentRes = { hits: [], corpus: null }
     let commentError = null
     const hasCJK = /[\u4e00-\u9fff]/.test(query)
-    const wantsCommentScan = hasCJK || r.results.length === 0
+    // Tier3：符号命中但没有任何结果覆盖整个查询（多词短语）时也扫注释/字符串——否则
+    // 'divide by zero' 里符号 divide 一命中，string.js 里的同名错误文案永远扫不到。
+    const phraseIncomplete = !!(r.token_coverage && r.token_coverage.coverage < 1 && r.token_coverage.searchable >= 2)
+    const wantsCommentScan = hasCJK || r.results.length === 0 || phraseIncomplete
     if (wantsCommentScan) {
       try {
         // 仅测试/诊断接缝：生产不传 commentScanMaxFiles，走 comment-search.js 的 MAX_FILES 默认值
@@ -205,7 +212,7 @@ export async function handle(args, context) {
       // F2-L0（2026-10-29 自用试用修正）：原 matching_note 只说了「非语义」，没说「怎么读分」——
       // 于是只命中 1/5 个词的裸分候选被当成「相似度不高的答案」。
       // 现在每条结果自带 matched/coverage/match_kind，低覆盖率的进 partial_matches。
-      matching_note: 'Deterministic token+intent matching (NOT semantic/embedding search). Read each hit by: matched = which query tokens it actually hit; coverage = hit tokens / searchable tokens (1 = the whole query matched; <0.5 = only part of the query matched and the hit is parked in partial_matches instead of results); match_kind = exact_symbol | symbol_substring | symbol_weak | file_path | intent. Use precise symbol/file names for best results.',
+      matching_note: 'Deterministic token+intent matching (NOT semantic/embedding search). Read each hit by: matched = which query tokens it actually hit; coverage = hit tokens / searchable tokens (1 = the whole query matched; hits below 0.5 coverage are parked in partial_matches instead of results EXCEPT exact_symbol hits, which stay in results — an exact symbol name is an answer even when the rest of the query did not match); match_kind = exact_symbol | symbol_substring | symbol_weak | file_path | intent. Use precise symbol/file names for best results.',
       results: r.results.slice(0, limit),
       count: r.results.slice(0, limit).length,
       // P1（专家 2026-10-31）：假设词的来源与影响面必须随回执抵达调用方，
@@ -259,7 +266,7 @@ export async function handle(args, context) {
       summary: `${r.results.slice(0, limit).length} matches found${r.partial_matches?.length ? ` (+${r.partial_matches.length} partial, coverage<0.5)` : ''}${commentRes.hits.length ? ` (+${commentRes.hits.length} comment matches)` : ''}${docHits.length ? ` (+${docHits.length} document hits${weakDocs.length ? `, ${weakDocs.length} weak` : ''})` : ''}${expanded.length ? ` (+${expanded.length} via hypothesis terms — NOT results)` : ''}${!commentRes.hits.length && commentScan.performed ? ` (comment scan: ${commentScan.corpus_files} files scanned, 0 hits${commentScan.corpus_truncated ? ', truncated' : ''})` : ''}`,
       ...(initWarning ? { init_warning: initWarning } : {}),
       next_step: r.results.length > 0
-        ? 'To inspect a hit: read_symbol(file=..., name=...) or references(symbol=...)'
+        ? 'To inspect a hit: code_read(locator={file_path:<file>, name:<symbol>}) or references(symbol=...)'
         : (commentRes.hits.length
           // G2-CE18：注释命中的覆盖率必须写进下一步（它是「值不值得去看」的唯一依据），
           // 且不得暗示已经找到实现

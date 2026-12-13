@@ -5,19 +5,27 @@ import { randomBytes, createHash } from 'node:crypto'
 import { join, relative, isAbsolute } from 'node:path'
 import { DEFAULT_IGNORE_DIRS, collectFilesWithDirStats, parseMalongignore } from '../file-collector.js'
 import * as store from './entry-store.js'
-import { isTerminalLifecycle } from './entry-store.js'
+import { isTerminalLifecycle, isActiveLifecycle } from './entry-store.js'
 import { projectEffectiveState, inflightFacts } from '../workflow/effective-state.js'
 import { checkAttempts, latestCheckScope, checkScopeForJob, unresolvedStoppedAttempt, stoppedAttemptResolutions, resolvedStoppedCheckOperationIds } from '../workflow/check-attempts.js'
 import { listJobs } from '../workflow/jobs.js'
+import { doctorCommand } from '../index-db-diagnostics.js'
 
 export function traceId() { return `trc_${Date.now()}_${randomBytes(3).toString('hex')}` }
 
-// allowed_actions 语义（ADR-004）：它是「推荐下一步」而非权限清单——active 任务上
-// 写/检/控制工具仍可调用（各自有前置校验）。显式告知，避免调用方当 ACL 读。
-export const ACTIONS_NOTE = 'allowed_actions = recommended next steps, NOT permissions — other graph tools stay callable on an active task (dry_run defaults: patch previews).'
+// recommended_actions 语义（ADR-004）：它是「推荐下一步」而非权限清单——active 任务上
+// 写/检/控制工具仍可调用（各自有前置校验）。allowed_actions 是旧名字的兼容别名。
+export const ACTIONS_NOTE = 'recommended_actions (deprecated alias: allowed_actions) = recommended next steps, NOT permissions — other graph tools stay callable on an active task (dry_run defaults: patch previews).'
 
-export function makeError(code, message, suggestion) {
-  return { ok: false, error: code, code, message, ...(suggestion ? { suggestion } : {}), trace_id: traceId() }
+export function makeError(code, message, suggestion, fields = null) {
+  // 第四参可选：A02 需要 next_action/task_hint 这类结构化恢复字段；
+  // 旧调用（3 参）行为不变，字段顺序保持 trace_id 在最后。
+  return {
+    ok: false, error: code, code, message,
+    ...(suggestion ? { suggestion } : {}),
+    ...(fields && typeof fields === 'object' && !Array.isArray(fields) ? fields : {}),
+    trace_id: traceId(),
+  }
 }
 
 // 2026-11-05 发布前走查：state_commit_pending 的文案不能默认调用方传了 request_id。
@@ -38,29 +46,33 @@ export function stateCommitPendingText(tool, what, code, requestId) {
 
 // WP08R-5 P4：未知 task_id 错误可执行化——附同 workspace 活跃任务候选（防模型编造 task id 后无路可走）
 export function unknownTaskError(workspaceDir, task_id) {
-  let actives = []
-  // D-02（专家裁决 A）：活跃候选必须排除全部终态（旧实现只排 cancelled，
-  // 于是把 task_completed / task_abandoned 当成「可复用」推荐给 LLM —— 与写守卫矛盾）。
-  try { actives = (listTasks(workspaceDir) || []).filter(t => !isTerminalLifecycle(t.lifecycle)).map(t => t.task_id).slice(0, 3) } catch {}
   // R21-F10（2026-11-05 真机轨迹复盘）：B 池 14 天 20 次 task_not_found，
   // 逐条核对后【没有一条是编造 id】——全部是「任务不在当前状态目录里」。
   // 任务按 MALONG_STATE_DIR 隔离（entry-store 的 baseDir），换宿主/换 profile
   // （opencode 的 ~/.config/malong vs dsh 的 ~/.local/state/malong-dsh）就会看不见，
   // 但旧文案一口咬定「不要编造 task_id」，把用户引到完全错误的方向。
-  // 现在按有/无活跃任务分两种说法，并把 state dir 这条最常见成因摆出来。
+  //
+  // Q3（2026-12-02 专家裁决）：没有可信权限隔离时，不得把「同 workspace」当成
+  // 「同权限」并枚举 task_id/task_hint。这里只给已有的授权列表入口（code_status），
+  // 由该入口按调用方实际可访问的 workspace 返回结果；不自动选择、不自动替换 task_id。
   const stateHint = (() => {
     try {
       const d = process.env.MALONG_STATE_DIR
       return d ? ` (current MALONG_STATE_DIR=${d})` : ''
     } catch { return '' }
   })()
-  const suggestion = actives.length
-    ? 'Re-use an active task in this workspace (' + actives.join(', ') + ') or call code_task {workspace_dir, goal} to create a new one.'
-    : 'No active task for this task_id in this workspace. Tasks are stored per MALONG_STATE_DIR' + stateHint +
-      ', so a task created by another host/profile (e.g. opencode vs dsh) or after changing the state dir is not visible here. '
-      + 'Call code_task {workspace_dir, goal} to create a task first — do not invent a task_id. '
-      + 'If you were mid-task, re-create the task and reuse your last read_ref/write_read_refs.'
-  return makeError('task_not_found', 'Unknown task_id: ' + task_id, suggestion)
+  const suggestion = 'No task with this task_id is visible in this workspace (searched workspace_dir="' + workspaceDir + '"). Tasks are stored per MALONG_STATE_DIR' + stateHint +
+    ', so a task created by another host/profile (e.g. opencode vs dsh) or after changing the state dir is not visible here. If you omitted workspace_dir, the searched value above is the host/session default — retry with the top-level workspace_dir of the workspace where the task was created. '
+    + 'Call code_status {workspace_dir} to list the tasks you can access, then pass an explicit task_id — this error does not choose one for you. '
+    + 'If you were mid-task, re-create the task with code_task {workspace_dir, goal} and reuse your last read_ref/write_read_refs.'
+  return makeError('task_not_found', 'Unknown task_id: ' + task_id, suggestion, {
+    next_action: {
+      tool: 'code_status',
+      args: { workspace_dir: workspaceDir },
+      requires_input: false,
+      note: 'Existing authorized list entry: lists the tasks visible in this workspace. This is not an automatic task selection; choose an explicit task_id from the result.',
+    },
+  })
 }
 
 // WP08R-5 P6：graph 接口读工具是 code_read——写错误透出前归一 read_symbol 旧名（classic 接口名称本就是 read_symbol，只在 S2/S3 出口调用）
@@ -103,6 +115,8 @@ export const WRITE_ERROR_DETAIL_KEYS = [
   // closest_match 是 error-codes.findClosestMatch 的返回值（line/similarity/snippet），
   // 纯文件内容派生，不含路径或密钥。
   'closest_match',
+  // 受保护路径确认事实（PATH_BLOCKED）：confirm_required 时调用方带 allow_protected_path=true 重试同一次写
+  'protected_segment', 'confirmable', 'confirm_required',
 ]
 
 export function forwardWriteErrorDetail(r) {
@@ -123,11 +137,20 @@ export function forwardWriteErrorDetail(r) {
 // 历史问题：写守卫只拦 cancelled，但终态枚举有 4 个（pruneTasks 已当终态清理）。
 // 实测 completed/done/abandoned 均可写盘 —— 等于「往一个即将被清理的任务里写」。
 // 判据统一在 entry-store.isTerminalLifecycle（单一来源，不在此处重复定义）。
-export { isTerminalLifecycle }
+export { isTerminalLifecycle, isActiveLifecycle }
 
 export function assertTaskWritable(task) {
-  if (!isTerminalLifecycle(task?.lifecycle)) return null
-  const lc = task.lifecycle
+  // Q4：只有显式 active 才可写。未知/损坏 lifecycle 不能因为「不是终态」就放行——
+  // 那会让写入落进一个状态无法确认的任务（complete 也会拒绝这种任务）。
+  if (isActiveLifecycle(task?.lifecycle)) return null
+  const lc = task?.lifecycle
+  if (!isTerminalLifecycle(lc)) {
+    return makeError(
+      'task_lifecycle_unknown',
+      `task ${task?.task_id || '(unknown)'} has lifecycle=${lc ?? 'missing'} (not active, not a known terminal state): writes are closed until the state is confirmed.`,
+      'Re-read code_status with the task_id; if the task record is corrupt, start a new task. Do not write into a task whose lifecycle cannot be confirmed.',
+    )
+  }
   if (lc === 'cancelled') {
     return makeError(
       'task_cancelled',
@@ -152,7 +175,29 @@ export function taskHeader(task) {
     // 仅在任务记录里存在时输出（旧任务/旧快照不凭空造字段）。
     ...(task.route_source ? { route_source: task.route_source } : {}),
     ...(task.route_evidence ? { route_evidence: task.route_evidence } : {}),
+    // Q4：关闭结果与验证状态必须跟着任务头走。旧客户端只看 lifecycle=completed 时，
+    // 至少还能看到 closure_outcome/verification；新消费者不把 incomplete 当正常完成。
+    ...(task.completion?.closure_outcome ? {
+      closure_outcome: task.completion.closure_outcome,
+      ...(task.completion?.verification ? { verification: task.completion.verification } : {}),
+      normally_completed: task.completion.closure_outcome === 'normal',
+    } : (task.lifecycle === 'completed' ? { closure_outcome: 'legacy_unknown', normally_completed: false } : {})),
+    // 顶层 closure_outcome 只属于 cancelled（complete 的来源是 completion，不能被旧字段覆盖）。
+    ...(task.lifecycle === 'cancelled' && task.closure_outcome ? { closure_outcome: task.closure_outcome, normally_completed: false } : {}),
   }
+}
+
+// Tier3：错误信封归一（additive，只补缺失的 code 别名，不改原字段）——classic 工具错误形状
+// 历史上有三种风格：{error:'x'} / {error_code:'X', error:'x'} / error 为对象 {code}。
+// 统一后新消费方只读 code 即可，读 error/error_code 的旧消费方不受影响。
+export function normalizeErrorCode(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result) || !result.error) return result
+  if (!result.code) {
+    if (typeof result.error === 'string' && result.error) result.code = result.error
+    else if (typeof result.error_code === 'string' && result.error_code) result.code = result.error_code.toLowerCase()
+    else if (typeof result.error === 'object' && typeof result.error.code === 'string') result.code = result.error.code
+  }
+  return result
 }
 
 export function envelope({ task = null, observation = null, allowed_actions = [], extra = {} }) {
@@ -160,7 +205,8 @@ export function envelope({ task = null, observation = null, allowed_actions = []
     ok: true,
     ...(task ? { task } : {}),
     ...(observation ? { observation } : {}),
-    ...(allowed_actions.length ? { allowed_actions } : {}),
+    // 新名字是 recommended_actions；allowed_actions 保留为旧调用方兼容别名。
+    ...(allowed_actions.length ? { recommended_actions: allowed_actions, allowed_actions } : {}),
     ...extra,
     trace_id: traceId(),
   }
@@ -215,7 +261,7 @@ export function hasNonAscii(s) { return /[^\x00-\x7F]/.test(String(s ?? '')) }
 // S3.3（T20）：任务 schema/graph 版本。新建任务盖章；读/写入口对「更新的版本」显式拒绝（不猜）。
 // 旧任务（无 schema_version）视为当前兼容，不强制迁移、不写盘（向后兼容 fixtures）。
 export const TASK_SCHEMA_VERSION = 1
-export const GRAPH_VERSION = '0.6.4'
+export const GRAPH_VERSION = '0.7.5'
 export function ensureTaskVersion(task) {
   const v = task?.schema_version
   if (v == null) return { ok: true, legacy: true }
@@ -231,14 +277,23 @@ export function fileHash(workspaceDir, rel) {
 
 // 统一操作写入：upsert 到 t.operations + 同步 node/result_kind + 生成 operation 事件
 // （code_patch/code_batch 共用，§消重）
-export function operationEvent(t, op, { node, result_kind } = {}) {
+export function operationEvent(t, op, { node, result_kind, write_bases } = {}) {
   const arr = [...(t.operations || [])]
   const i = arr.findIndex(o => o.operation_id === op.operation_id)
   if (i >= 0) arr[i] = op; else arr.push(op)
   t.operations = arr
   if (node) t.node = node
   if (result_kind) t.result_kind = result_kind
-  return { type: 'operation', data: { operation: op, ...(node ? { node } : {}), ...(result_kind ? { result_kind } : {}) } }
+  return {
+    type: 'operation',
+    data: {
+      operation: op,
+      ...(node ? { node } : {}),
+      ...(result_kind ? { result_kind } : {}),
+      // B03/B04：写基准随成功操作事件落盘；快照丢失后仍可恢复，不靠二次读文件猜。
+      ...(Array.isArray(write_bases) && write_bases.length ? { write_bases } : {}),
+    },
+  }
 }
 
 // 稳定序列化：键排序，确保同载荷同哈希（跨进程/字段顺序无关）
@@ -305,6 +360,36 @@ export function writeBasesForOperation(task, operationId) {
     out[b.canonical_path] = b.read_ref
   }
   return out
+}
+
+// B03（2026-12-02 专家裁决）：恢复简报必须能回答「我手上还有哪些写基准、它是否仍匹配当前文件」。
+// 只做投影：读最近 N 个 write_bases 的 file_version 与当前文件字节比对，current=true/false/unknown；
+// 不自动换基准、不重试、不删除历史，也不把 stale wbase 包装成 ready。
+export function projectWriteBases(task, { workspaceDir = null, limit = 5 } = {}) {
+  const all = Array.isArray(task?.write_bases) ? task.write_bases : []
+  const n = Math.max(1, Math.min(Number(limit) || 5, 20))
+  const items = all.slice(-n).map(b => {
+    let current = 'unknown'
+    if (workspaceDir && typeof b?.canonical_path === 'string' && b.canonical_path) {
+      try {
+        const p = join(workspaceDir, b.canonical_path)
+        const st = statSync(p)
+        if (st.isFile() && st.size <= 2 * 1024 * 1024) {
+          const hash = 'sha256:' + createHash('sha256').update(readFileSync(p)).digest('hex')
+          current = b.file_version?.hash ? (hash === b.file_version.hash) : 'unknown'
+        }
+      } catch { current = 'unknown' }
+    }
+    return {
+      read_ref: b.read_ref || null,
+      file: b.canonical_path || b.locator?.file_path || null,
+      file_version: b.file_version || null,
+      operation_id: b.operation_id || null,
+      created: b.created || null,
+      current,
+    }
+  }).reverse()
+  return { items, total: all.length, omitted: Math.max(0, all.length - items.length) }
 }
 
 // 路由推断：goal 关键词 → plan §6.2 enum（显式 route 优先，服务端不再改）
@@ -430,6 +515,29 @@ export function extractTokens(goal) {
 
 // S1：入口自带索引保障（graph 臂不含 reindex 工具）。小仓库直接全量增量索引；
 // 超 5000 文件截断并标记（S1 面向合成小仓库/单仓定位，不做全量大仓审计）。
+// 索引库打不开时的统一回执（2026-12-01 自查）：错误里带 stage=/路径/扩展码，建议里带可直接执行的 doctor 命令。
+// 旧实现：handler 未设防 → 异常冒到 invoke_capability → delegate_failed /「<tool> threw: …」+「The original tool
+// crashed; adjust inputs」——真因被包成「工具崩了」，读工具还被记成 unsafe failure。
+export function indexFailurePayload(e, workspaceDir) {
+  return {
+    error: 'index_failed',
+    code: 'index_failed',
+    message: 'Indexing failed: ' + (e && e.message ? e.message : e),
+    suggestion: 'The error names the failing stage + DB path + SQLite extended code. Diagnose: ' + doctorCommand(workspaceDir) + '; fallback: MALONG_INDEX_SQLITE_PROFILE=compat, then MALONG_INDEX_BACKEND=sqljs.',
+  }
+}
+
+// initWorkspace 失败 → 结构化回执；成功 → null。用法：const guard = await initWorkspaceGuarded(...); if (guard) return guard
+export async function initWorkspaceGuarded(codeIndexService, workspaceDir) {
+  try {
+    await codeIndexService.initWorkspace(workspaceDir)
+    return null
+  } catch (e) {
+    try { codeIndexService.noteIndexError?.(e, workspaceDir) } catch {}
+    return indexFailurePayload(e, workspaceDir)
+  }
+}
+
 export async function ensureIndexed(codeIndexService, workspaceDir) {
   await codeIndexService.initWorkspace(workspaceDir)
   const igPath = join(workspaceDir, '.malongignore')
@@ -669,6 +777,17 @@ export function buildTaskNextAction({ workspaceDir, task_id, task, read_ref = nu
       note: 'Task is cancelled; reopen to continue this task, or start a new code_task.',
     }
   }
+  // Q4：completed/done/abandoned 是终态，不能再推荐 code_check/code_patch；
+  // 旧实现只处理 cancelled，完成态会继续给出检查/写入动作，随后被写守卫拒绝。
+  // 新任务需要 goal，属于需要输入的模板，不能伪装成 ready next_action。
+  if (isTerminalLifecycle(task?.lifecycle)) {
+    return {
+      tool: 'code_task',
+      args: { workspace_dir: workspaceDir },
+      requires_input: true,
+      note: 'Task is closed (lifecycle=' + task.lifecycle + (task.completion?.closure_outcome ? ', closure_outcome=' + task.completion.closure_outcome : '') + '). Start a new code_task with a goal; completed tasks are not reopenable. ' + (task.completion?.verification && task.completion.verification !== 'validated' ? 'The closed task did not satisfy verification (' + task.completion.verification + ').' : ''),
+    }
+  }
   // WP01：有效性/在途统一取共享投影（p 未传则内部计算一次；所有出口共用同一投影结果）
   const proj = p || projectEffectiveState(workspaceDir, task)
   // 14-A AC31：在途优先——后台 job / 在途写操作不得被「完成」或「重新检查」覆盖（专家 ed28e0a：in_flight=1 仍 done）
@@ -779,8 +898,10 @@ export function buildTaskNextAction({ workspaceDir, task_id, task, read_ref = nu
         tool: 'code_check',
         args: { workspace_dir: workspaceDir, task_id, ...checkReuseArgs(task, uv.kinds, { workspaceDir }), run: true },
         optional: true,
-        unverified: { reason: uv.reason, kinds: uv.kinds, detail: uv.detail, scope: (uv.scope ?? uvParams?.workdir ?? null) },
-        note: 'Unverified: the selected checks have no runnable target in this workspace (' + uv.detail.join('; ') + ') — environment limitation, not a code defect. Finish and report the change as unverified, or add a check target and re-run with these args (same scope' + (uvParams?.workdir != null ? ', workdir=' + uvParams.workdir : '') + '). Do not edit code to satisfy this message.',
+        unverified: { reason: uv.reason, kinds: uv.kinds, detail: uv.detail, scope: (uv.scope ?? uvParams?.workdir ?? null), ...(uv.protocol_gap ? { protocol_gap: true } : {}) },
+        note: uv.protocol_gap
+          ? 'Unverified: the check command(s) ran and exited 0 but produced no recognized test protocol (' + uv.detail.join('; ') + ') — a protocol gap, not a code defect or a missing target. Re-run with verifier:"exit" (already in args) to declare the exit code as the verdict, or finish and report the change as unverified. Do not edit code to satisfy this message.'
+          : 'Unverified: the selected checks have no runnable target in this workspace (' + uv.detail.join('; ') + ') — environment limitation, not a code defect. Finish and report the change as unverified, or add a check target and re-run with these args (same scope' + (uvParams?.workdir != null ? ', workdir=' + uvParams.workdir : '') + '). Do not edit code to satisfy this message.',
       }
     }
     return {
@@ -998,13 +1119,27 @@ export function unresolvedStoppedCheck(task, { workspaceDir = null } = {}) {
 }
 
 // 重跑参数复用（缺省 checks 取 fallback；workdir/timeout/verifier 有则带）
+// trial2：最近一次同类检查是「真跑了 + exit 0 但无测试协议」的 skipped 时，复用
+// verifier=protocol 只会再 skipped 一次（与 code_check 自身的 exit 建议打架）——
+// 此时升级为 verifier=exit，与 buildCheckFollowup 同口径；显式 exit 记录优先。
+export function protocolGapKinds(task, kinds) {
+  const ev = Array.isArray(task?.evidence) ? task.evidence : []
+  return (kinds || []).filter(k => {
+    const last = [...ev].reverse().find(e => e?.kind === k && ['test', 'typecheck', 'lint'].includes(String(e?.kind || '')))
+    return !!last && last.result === 'skipped' && last.actual?.ran === true && last.actual?.exit_code === 0 && last.provenance?.verifier !== 'exit'
+  })
+}
+
 export function checkReuseArgs(task, fallbackChecks = ['test'], opts = {}) {
   const p = lastCheckParams(task, opts)
+  const checks = (p && p.checks && p.checks.length ? p.checks : fallbackChecks)
+  const gapAll = checks.length > 0 && protocolGapKinds(task, checks).length === checks.length
+  const verifier = (p && p.verifier === 'exit') || gapAll ? 'exit' : (p ? p.verifier : null)
   return {
-    checks: (p && p.checks && p.checks.length ? p.checks : fallbackChecks),
+    checks,
     ...(p && p.workdir != null ? { workdir: p.workdir } : {}),
     ...(p && p.timeout != null ? { timeout: p.timeout } : {}),
-    ...(p && p.verifier ? { verifier: p.verifier } : {}),
+    ...(verifier ? { verifier } : {}),
   }
 }
 
@@ -1017,8 +1152,10 @@ export function envUnverified(task) {
   const group = last?.operation_id ? checks.filter(e => e.operation_id === last.operation_id) : [last]
   if (group.length === 0) return null
   if (!group.every(e => ['skipped', 'unavailable'].includes(String(e?.result || '')))) return null
+  const protocol_gap = group.length > 0 && group.every(e => e.result === 'skipped' && e.actual?.ran === true && e.actual?.exit_code === 0 && e.provenance?.verifier !== 'exit')
   return {
     reason: 'environment_limited',
+    protocol_gap,
     kinds: [...new Set(group.map(e => e?.kind).filter(Boolean))],
     detail: group.map(e => e.kind + ':' + e.result + (e?.actual?.notice ? ' (' + String(e.actual.notice).slice(0, 140) + ')' : '')),
     operation_id: last?.operation_id || null,
@@ -1141,7 +1278,7 @@ export function indeterminateReview(task, { workspaceDir = null } = {}) {
 // 条件：validated 且未陈旧、无在途 job/op、route≠review（review 的完成由 audit 证据与 findings 交还驱动）。
 // 返回 null 表示不适用；note 明说「仅工具侧完成」，不冒充业务目标达成。
 export function completionProjection({ workspaceDir, task, p = null } = {}) {
-  if (!task || task.lifecycle === 'cancelled') return null
+  if (!task || isTerminalLifecycle(task.lifecycle)) return null
   // WP01：机械要求满足 = 共享投影 progress=done（validated 且非陈旧、无在途/不确定、非终态）且 route≠review
   const proj = p || projectEffectiveState(workspaceDir, task)
   if (proj.progress !== 'done') return null
@@ -1282,6 +1419,13 @@ function matchScore(token, name, filePath) {
 // 候选符号：显式 target.symbol/target.file 锚定优先；其次 goal token 的
 // 内容命中（真实文件扫描）与符号名精确/模糊命中；最后按 target 路径亲和排序（同文件 > 同目录 > 全局）。
 export async function findCandidates(codeIndexService, workspaceDir, goal, target, opts = {}) {
+  // D17（2026-12-02 专家裁决）：先测量再优化。content 扫描与符号/排序分开计时，
+  // 但两者有重叠（content 命中后逐行映射符号），报告时不得把分段相加当端到端。
+  const _tCandidateStart = Date.now()
+  let _tAfterContent = _tCandidateStart
+  const markCandidateTimings = () => {
+    if (scanMeta) scanMeta.timings = { content_ms: _tAfterContent - _tCandidateStart, symbols_rank_ms: Date.now() - _tAfterContent, total_ms: Date.now() - _tCandidateStart }
+  }
   // 收集器返回绝对路径（索引 API 用相对路径）——统一归一化为工作区相对路径，防跨层比较/拼接失配
   // LH-005：统一走 toWorkspaceRel（win 反斜杠/盘符/混合分隔符归一后再比较）
   const norm = (f) => toWorkspaceRel(f, workspaceDir)
@@ -1400,6 +1544,7 @@ export async function findCandidates(codeIndexService, workspaceDir, goal, targe
     }
   }
 
+  _tAfterContent = Date.now()
   for (const t of tokens) {
     if (seen.size >= seenCap) break
     try {
@@ -1478,7 +1623,7 @@ export async function findCandidates(codeIndexService, workspaceDir, goal, targe
       matched: [...seen.values()].some(e => fileOf(e) === targetFile && String(e.c.name || '') === String(target.symbol)),
     }
   }
-  if (legacy) return [...seen.values()].sort((a, b) => rank(a) - rank(b) || a.order - b.order).map(e => e.c)
+  if (legacy) { markCandidateTimings(); return [...seen.values()].sort((a, b) => rank(a) - rank(b) || a.order - b.order).map(e => e.c) }
 
   // 11-B：评分排序——匹配强度求和 + 共现加成（同符号命中多 token）+ 锚点/内容/路径亲和
   // 12-B：短泛常量降权——variable/constant 精确同名证据弱于函数/方法（version/source/hash 不应压过核心逻辑）；
@@ -1590,13 +1735,23 @@ export async function findCandidates(codeIndexService, workspaceDir, goal, targe
     || null
   const topScore = topEntry ? scoreOf(topEntry) : 0
   const bestProdScore = bestProd ? scoreOf(bestProd) : 0
-  const confidenceLevel = !topEntry ? 'none'
+  let confidenceLevel = !topEntry ? 'none'
     : (pathTier(topEntry) === 0 && topScore >= 100) ? 'high'
       : (bestProdScore >= 100) ? 'medium'
         : 'low'
+  // trial2：首位只靠 search_terms 假设词命中（与目标措辞零重合）时不得标 high——
+  // 假设词是猜测不是事实，next_action 照单读它会把无关符号当目标。
+  const goalTokenSet = new Set(goalTokens.map(t => String(t).toLowerCase()))
+  const extraTokenSet = new Set(extraTerms.map(t => String(t).toLowerCase()))
+  const topMatched = topEntry ? matchedTermsOf(topEntry) : []
+  const hypothesisOnlyTop = !!topEntry && !topEntry.anchor && !targetFile && extraTokenSet.size > 0 && topMatched.length > 0
+    && topMatched.every(t => extraTokenSet.has(String(t).toLowerCase()))
+    && !topMatched.some(t => goalTokenSet.has(String(t).toLowerCase()))
+  if (hypothesisOnlyTop && confidenceLevel === 'high') confidenceLevel = 'medium'
   if (scanMeta) {
     scanMeta.confidence = {
       level: confidenceLevel,
+      ...(hypothesisOnlyTop ? { hypothesis_only_top: true } : {}),
       top_is_test_or_noisy: !!topEntry && pathTier(topEntry) > 0,
       test_intent: goalHasTestIntent,
       best_production: bestProd ? { file: bestProd.c.file_path, name: bestProd.c.name, score: bestProdScore } : null,
@@ -1616,6 +1771,7 @@ export async function findCandidates(codeIndexService, workspaceDir, goal, targe
     if (head.length < FIRST_SCREEN && n < PER_FILE_TOP) { head.push(e); perFile.set(f, n + 1) }
     else overflow.push(e)
   }
+  markCandidateTimings()
   return [...head, ...overflow].map(e => {
     const c = { ...e.c }
     const mt = matchedTermsOf(e)

@@ -374,7 +374,7 @@ try { rmSync(TMP, { recursive: true, force: true }) } catch {}
   const healthMod = await import(pathToFileURL(join(__dirname, '..', 'tools', 'tool-health', 'handler.js')).href)
   process.env.MALONG_STATE_DIR = join(TMP, 'state-health')
   const WS2 = join(TMP, 'ws-entry'); mkdirSync(WS2, { recursive: true })
-  const doneTask = { task_id: 'task_old', revision: 1, lifecycle: 'completed', node: 'done', materials: [], workspace_dir: WS2 }
+  const doneTask = { task_id: 'task_old', revision: 1, lifecycle: 'completed', node: 'done', materials: [], completion: { closure_outcome: 'normal' }, workspace_dir: WS2 }
   entryStore.putTask(WS2, doneTask, { type: 'task_created', task: doneTask })
   const snap = join(process.env.MALONG_STATE_DIR, 'entry-tasks', entryStore.wsHash(WS2), 'task_old.json')
   const old = Date.now() / 1000 - 3600 * 73 // 73h（cutoff 72h）：防止 utimes 与 prune 同毫秒导致边界毛刺
@@ -412,6 +412,41 @@ try { rmSync(TMP, { recursive: true, force: true }) } catch {}
   })
   const dbCheck = r.checks.find(c => c.name === 'Workspace databases')
   assert(dbCheck?.databases?.length === 10 && dbCheck.databases_omitted === 2, `S3 库列表截断 top-10（得 ${dbCheck?.databases?.length}/${dbCheck?.databases_omitted}）`)
+}
+
+// ── 健康默认 compact：PASS 只留计数，FAIL/INFO 保留；detail="full" 才全量 ──
+{
+  const healthMod = await import(pathToFileURL(join(__dirname, '..', 'tools', 'tool-health', 'handler.js')).href)
+  const checks = Array.from({ length: 9 }, (_, i) => ({ name: 'pass' + i, status: 'PASS', detail: 'ok' }))
+  checks.push({ name: 'bad', status: 'FAIL', detail: 'boom' })
+  checks.push({ name: 'Workspace databases', status: 'INFO', detail: '2 database(s)', databases: [{}, {}], databases_omitted: 0 })
+  const mock = async () => ({
+    status: 'warn', checks,
+    parser_identity: {
+      resolved_bin_sha256: 'x'.repeat(64), drift: { detected: false },
+      daemon: {
+        exe_path: '/x/malong-parse',
+        cache: { entries: 10, hits: 5, misses: 5, hit_ratio: 0.5, total_memory_bytes: 999 },
+        source_cache: { entries: 3, hits: 2, misses: 1, hot_files: [{ path: 'a' }] },
+        stats: { by_language: { javascript: 3 }, symbol_counts: { '0_10': 7 }, hot_files: [{ path: 'b' }] },
+      },
+    },
+  })
+  const compact = await healthMod.handle({ action: 'check' }, { runHealthCheck: mock, stateDir: TMP })
+  assert(compact.checks_summary?.total === 11 && compact.checks_summary?.pass === 9 && compact.checks_summary?.fail === 1, `health compact 计数（得 ${JSON.stringify(compact.checks_summary)}）`)
+  assert(compact.checks.length === 11 && compact.checks.some(c => c.name === 'bad') && compact.checks.some(c => c.name === 'Workspace databases'), `health compact 保留全部检查名（得 ${JSON.stringify(compact.checks.map(c => c.name))}）`)
+  assert(compact.checks.find(c => c.name === 'pass0')?.detail === undefined, 'health compact 的 PASS 只留 name/status')
+  assert(compact.checks.find(c => c.name === 'Workspace databases')?.databases === undefined && compact.checks.find(c => c.name === 'Workspace databases')?.databases_count === 2, 'health compact 折叠 databases 列表')
+  assert(compact.parser_identity?.daemon?.source_cache?.hot_files === undefined && compact.parser_identity?.daemon?.source_cache?.hot_files_omitted === 1, 'health compact 折叠 parser hot_files')
+  assert(compact.parser_identity?.daemon?.cache?.total_memory_bytes === undefined && compact.parser_identity?.daemon?.cache?.entries === 10, 'trial2 health compact 收编 daemon.cache 明细（保留计数）')
+  assert(compact.parser_identity?.daemon?.stats?.symbol_counts === undefined && compact.parser_identity?.daemon?.stats?.by_language?.javascript === 3, 'trial2 health compact 收编 daemon.stats（保留 by_language）')
+  assert(compact.parser_identity?.daemon?.exe_path === undefined && compact.parser_identity?.resolved_bin_sha256 === undefined, 'trial2 health compact（无漂移）去掉 exe 路径/二进制哈希')
+  const mockDrift = async () => ({ status: 'warn', checks, parser_identity: { drift: { detected: true }, daemon: { exe_path: '/x/malong-parse', source_cache: { hot_files: [{ path: 'a' }] }, stats: { hot_files: [] } } } })
+  const compactDrift = await healthMod.handle({ action: 'check' }, { runHealthCheck: mockDrift, stateDir: TMP })
+  assert(compactDrift.parser_identity?.daemon?.exe_path === '/x/malong-parse', 'trial2 health compact（有漂移）保留 exe 路径全量定位')
+  const full = await healthMod.handle({ action: 'check', detail: 'full' }, { runHealthCheck: mock, stateDir: TMP })
+  assert(full.checks.length === 11 && full.checks_summary === undefined, 'health detail=full 返回全量检查')
+  assert(full.parser_identity?.daemon?.cache?.total_memory_bytes === 999, 'trial2 health detail=full 保留 parser 全量明细')
 }
 
 try { rmSync(TMP, { recursive: true, force: true }) } catch {}

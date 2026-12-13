@@ -5,10 +5,11 @@
 import { existsSync, writeFileSync } from 'node:fs'
 import {
   makeError, envelope, getTask, updateTaskCas, findOperation, payloadHash, newOperationId,
-  traceId, fileHash, operationEvent, ensureTaskVersion, assertTaskWritable, taskHeader, unknownTaskError, addWriteBasesToTask, writeBasesForOperation,
+  traceId, fileHash, operationEvent, ensureTaskVersion, assertTaskWritable, isTerminalLifecycle, taskHeader, unknownTaskError, addWriteBasesToTask, writeBasesForOperation,
   forwardWriteErrorDetail, stateCommitPendingText,
 } from '../entry-shared.js'
 import { handle as writeSymbolHandle } from '../tool-write-symbol/handler.js'
+import { findProtectedSegment, validateFilePath, protectedPathErrorExtra } from '../../error-codes.js'
 import { serializeReceipt, opGuarantee } from '../../workflow/receipt.js'
 
 export async function handle(args, context) {
@@ -28,7 +29,7 @@ export async function handle(args, context) {
     return unknownTaskError(workspaceDir, task_id)
   }
   if (task.workspace_dir !== workspaceDir) {
-    return makeError('task_workspace_mismatch', `task ${task_id} belongs to a different workspace_dir`)
+    return makeError('task_workspace_mismatch', `task ${task_id} belongs to workspace_dir ${task.workspace_dir}, not ${workspaceDir}`, 'Retry with top-level workspace_dir="' + task.workspace_dir + '" — that is the workspace this task_id belongs to (searched: "' + workspaceDir + '").')
   }
   const ver = ensureTaskVersion(task)
   if (!ver.ok) {
@@ -73,6 +74,7 @@ export async function handle(args, context) {
     create: args?.create === true,
     ...(args?.preserve_decorators === false ? { preserve_decorators: false } : {}),
     ...(args?.allow_unsafe_no_base === true ? { allow_unsafe_no_base: true } : {}),
+    ...(args?.allow_protected_path === true ? { allow_protected_path: true } : {}),
   }
 
   const payload_hash = payloadHash({
@@ -106,8 +108,11 @@ export async function handle(args, context) {
   }
 
   // LH-001：终态守卫——cancelled 任务拒绝新副作用操作（上面的 succeeded dedup 复读已放行）
+  // trial2：只读预览（dry_run）与 code_check 预览同口径放行——不落盘、不记操作；
+  // 落盘仍由 guard 拒绝，预览回执 next_action=null，不教调用方往终态任务 apply。
   const guard = assertTaskWritable(task)
-  if (guard) return guard
+  const terminalPreview = dry_run && isTerminalLifecycle(task.lifecycle) && task.lifecycle !== 'cancelled'
+  if (guard && !terminalPreview) return guard
 
   const base_version = op?.base_version
     || (material ? { file: material.file_version, symbol: material.symbol_version || null } : null)
@@ -149,12 +154,13 @@ export async function handle(args, context) {
         ...(noDiff && !alreadyApplied && !vHardFail ? { no_effect: true } : {}),
         ...((vHardFail || noBasePreview) ? { warning: [vHardFail ? 'syntax/bracket validation failed — apply will be blocked unless safety.block_on_validation_error=false' : null, noBasePreview ? 'no base_version: applying requires a read_ref for this file — code_read the file, then re-issue with the read_ref it returns.' : null].filter(Boolean).join(' ') } : {}),
         ...(noBasePreview ? { preview_without_base: true } : {}),
+        ...(terminalPreview ? { terminal_preview: true } : {}),
       },
       allowed_actions: ['code_patch', 'code_read', 'code_status'],
       extra: {
         request_id: args?.request_id,
         ...(batchNudge ? { batch_hint: batchNudge } : {}),
-        next_action: noBasePreview
+        next_action: terminalPreview ? null : noBasePreview
           ? { tool: 'code_read', args: { workspace_dir: workspaceDir, task_id, locator: { file_path: locator.file_path } }, note: (alreadyApplied || noDiff ? 'Nothing to apply — but a file-level read is still missing if you intend a different edit. ' : 'Preview OK (no file changed) but no base_version is available: ') + 'Read the FILE first, then re-issue code_patch with that read_ref and dry_run:false to apply.' }
           : (alreadyApplied || noDiff)
             ? null
@@ -176,6 +182,7 @@ export async function handle(args, context) {
                 ...(args?.create === true ? { create: true } : {}),
                 ...(args?.preserve_decorators === false ? { preserve_decorators: false } : {}),
                 ...(args?.allow_unsafe_no_base === true ? { allow_unsafe_no_base: true } : {}),
+                ...(args?.allow_protected_path === true ? { allow_protected_path: true } : {}),
                 ...(args?.safety ? { safety: args.safety } : {}),
                 dry_run: false,
                 ...(args?.request_id ? { request_id: args.request_id } : {}),
@@ -187,7 +194,9 @@ export async function handle(args, context) {
                   : 'Preview only (no file changed). Payload ' + echoBytes + 'B too large to echo — reuse the exact patch/content from your previous call, with dry_run:false.'),
             }
           })(),
-        next_step: noBasePreview
+        next_step: terminalPreview
+          ? 'Task is terminal: read-only preview only (nothing applied or recorded); applying it here would be rejected with task_terminal — start a new code_task for the change.'
+          : noBasePreview
           ? 'Preview only (no file changed; no base_version). Read the FILE first with code_read, then re-issue code_patch with that read_ref and dry_run:false to apply.'
           : alreadyApplied
             ? 'Already applied: the new content is already in the file, so there is nothing to do. If you expected a change, re-read the file — your old_string may be stale.'
@@ -203,6 +212,34 @@ export async function handle(args, context) {
     const rec = reconcileOperation(workspaceDir, task_id, task.revision, op, task.route, task.lifecycle)
     if (rec) return rec
     // 否则（prepared/failed 且文件仍为写前状态）落到下方重试
+  }
+
+  // 复验 P3#7：locator-only 应用不得绕过版本门——带 request_id 时 pv 预览(dry_run)先行会把 AMBIGUOUS
+  // 等匹配错误顶在 NO_BASE 前面。无 base 的 apply 在预检之前按 NO_BASE 拒（与 write-runtime 闸门同口径，
+  // allow_unsafe_no_base / create 除外，预览路径不受影响）。
+  if (!dry_run && !base_version && args?.allow_unsafe_no_base !== true && args?.create !== true) {
+    // 0.7.4 复验 P2：受保护且不可读的目标（.env/.pem/.key/node_modules 等，模板除外）走 code_read 是死路
+    //（读入口硬拦、拿不到 read_ref）——指引直接给双 opt-out 的组合；硬保护段（.git/.malong）先说路径真相。
+    const seg = findProtectedSegment(locator.file_path)
+    if (seg && !seg.template) {
+      if (!seg.confirmable) {
+        const pc = validateFilePath(locator.file_path, undefined, { allowProtectedPath: args?.allow_protected_path === true })
+        return mapWriteError({ error: { code: 'PATH_BLOCKED', ...(pc.detail ? { message: pc.detail } : {}), ...protectedPathErrorExtra(pc) } }, null, { workspace_dir: workspaceDir, task_id })
+      }
+      const retryArgs = { workspace_dir: workspaceDir, task_id, locator: { file_path: locator.file_path }, edit_mode, allow_protected_path: true, allow_unsafe_no_base: true, dry_run: false }
+      if (args?.patch) retryArgs.patch = args.patch
+      if (args?.content !== undefined) retryArgs.content = args.content
+      return mapWriteError({
+        error: {
+          code: 'VERSION_CONFLICT',
+          conflict_type: 'NO_BASE',
+          message: 'base_version is required to apply, but this file is under a protected segment and is not readable (code_read will be refused), so no read_ref can be obtained for it.',
+          suggestion: 'Retry the same write with BOTH allow_protected_path=true and allow_unsafe_no_base=true (the file stays unreadable; the write is confirmed explicitly).',
+          next_action: { tool: 'code_patch', args: retryArgs, note: 'Protected + unreadable: no read_ref exists; both confirmations are required. request_id omitted on purpose (fresh attempt).' },
+        },
+      }, null, { workspace_dir: workspaceDir, task_id })
+    }
+    return mapWriteError({ error: { code: 'VERSION_CONFLICT', conflict_type: 'NO_BASE', message: 'base_version is required to apply: supply a read_ref from a prior read (code_read) of this file (or allow_unsafe_no_base=true to opt out explicitly).', suggestion: 'Read the file first (code_read returns a read_ref), then retry the same write with that read_ref.', next_action: { tool: 'code_read', args: { workspace_dir: workspaceDir, task_id, locator: { file_path: locator.file_path } } } } }, null, { workspace_dir: workspaceDir, task_id })
   }
 
   // ── 应用 ──
@@ -287,11 +324,11 @@ export async function handle(args, context) {
   }
   let writeBases = {}
   const cas2 = updateTaskCas(workspaceDir, task_id, currentRev, (t) => {
-    const ev = operationEvent(t, finalOp, { node: 'edit', result_kind: 'partial' })
     writeBases = addWriteBasesToTask(t, workspaceDir,
       [{ file: locator.file_path, hash: r.new_version?.file?.hash }],
       { operation_id: finalOp.operation_id })
-    return ev
+    // 写基准必须在同一事件里落盘；只写快照会在快照丢失时带走恢复资产。
+    return operationEvent(t, finalOp, { node: 'edit', result_kind: 'partial', write_bases: t.write_bases })
   })
   if (!cas2.ok) {
     // 文件已写但任务状态提交竞态：保留 succeeded 语义，重试同 request_id 可终态收口
@@ -307,6 +344,7 @@ export async function handle(args, context) {
           ...opGuarantee('patch', args.create === true),
           files: [{ file: locator.file_path, status: 'written', pre_file_hash: finalOp.pre_file_hash || null, intended_file_hash: finalOp.intended_file_hash || null, result_file_hash: finalOp.result_file_hash || null }],
           committed: false, result_kind: 'partial', index_sync: r.reindex || null, undo: r.undo || null,
+          readback_status: r.readback_verified === true ? 'passed' : 'failed',
           readback_verified: r.readback_verified === true,
         }),
       },
@@ -333,6 +371,7 @@ export async function handle(args, context) {
         committed: true, result_kind: 'partial', index_sync: r.reindex || null, undo: r.undo || null,
         // R16k：readback 已经是真事实（不一致早就返回 READBACK_MISMATCH），
         // 但只写 'enforced'（策略口号）上层读不出「验过了」。补上可判读的布尔。
+        readback_status: r.readback_verified === true ? 'passed' : 'failed',
         readback_verified: r.readback_verified === true,
         readback: 'enforced',
       }),

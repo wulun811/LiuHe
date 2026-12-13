@@ -29,7 +29,7 @@ const TESTY_PATH = /(^|\/)(tests?|__tests__|fixtures?|benchmarks?|mocks?|samples
 // F2-L0（2026-10-29 自用试用修正）：覆盖率阈值。
 // 命中的查询词不足一半时，结果不是「低分答案」，而是「只匹配了查询的一部分」——
 // 必须与主表分开呈现，否则裸分会被读成「相似度不高」而不是「它只答了问题的一个碎片」。
-// 不变量：主表里每条结果的 coverage >= 本阈值。
+// 不变量（有例外）：主表结果须满足 keep() 四条之一——coverage>=本阈值只是其二，exact_symbol 等例外见 search() 内注释。
 const PARTIAL_COVERAGE = 0.5
 
 // 生成副本识别：与 tools/entry-shared.js 的 GENERATED_PATH_RE 同一条口径。

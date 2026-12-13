@@ -75,6 +75,36 @@ function putTask(id, extra) {
   assert(/search_terms are optional/.test(String(r.suggestion || '')), '③ suggestion 必须说明 search_terms 不能替代 query（得 ' + JSON.stringify(r.suggestion) + '）')
 }
 
+// ── ④ active 计数：只认显式 active；completed/cancelled/未知都不得算 active ──
+{
+  putTask('task_completed', { lifecycle: 'completed' })
+  putTask('task_cancelled', { lifecycle: 'cancelled' })
+  putTask('task_unknown_lifecycle', { lifecycle: 'corrupt-state' })
+  const r = await status.handle({ workspace_dir: WS })
+  const all = shared.listTasks(WS)
+  const expected = all.filter(t => shared.isActiveLifecycle(t.lifecycle)).length
+  assert(r.ok === true, '④ status 列表 ok（得 ' + JSON.stringify(r.error || r.ok) + '）')
+  assert(r.observation.active_count === expected, `④ active_count 只认显式 active（期望 ${expected}，实得 ${r.observation.active_count}）`)
+  assert(r.observation.unknown_lifecycle_count === 1, `④ 未知 lifecycle 单列 unknown（得 ${r.observation.unknown_lifecycle_count}）`)
+  assert(r.observation.active_count < all.length, '④ completed/cancelled/unknown 不得算入 active（失败路径）')
+}
+
+// ── ⑤ B03：write base 投影必须给出 current=true/false，且不自动换基准 ──
+{
+  const content = 'base-one\n'
+  writeFileSync(join(WS, 'wb.txt'), content)
+  putTask('task_wb', {
+    materials: [],
+    write_bases: [{ read_ref: 'wbase_1', origin: 'write', canonical_path: 'wb.txt', locator: { file_path: 'wb.txt' }, file_version: { hash: 'sha256:' + shared.sha256Hex(content) }, operation_id: 'op_wb', created: '2026-12-02T00:00:00.000Z' }],
+  })
+  let r = await status.handle({ workspace_dir: WS, task_id: 'task_wb' })
+  assert(r.observation.write_bases_total === 1 && r.observation.write_bases[0].current === true, '⑤ 当前匹配的 wbase current=true（得 ' + JSON.stringify(r.observation.write_bases) + '）')
+  writeFileSync(join(WS, 'wb.txt'), 'base-two\n')
+  r = await status.handle({ workspace_dir: WS, task_id: 'task_wb' })
+  assert(r.observation.write_bases[0].current === false, '⑤ 外部改动后 wbase current=false（得 ' + JSON.stringify(r.observation.write_bases) + '）')
+  assert(/do not auto-rebase/i.test(r.observation.write_bases_note || ''), '⑤ wbase 说明不得自动换基准')
+}
+
 try { rmSync(TMP, { recursive: true, force: true }) } catch {}
 console.log('== test-status-actionability: ' + pass + ' passed, ' + fail + ' failed ==')
 process.exit(fail > 0 ? 1 : 0)

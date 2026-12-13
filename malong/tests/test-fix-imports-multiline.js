@@ -228,6 +228,23 @@ async function run(file, content, opts = {}) {
   assert(tr.length === 1 && tr[0].new_string === '', `⑱ 可自动删整行（得 ${JSON.stringify(r.transaction_ready)}）`)
 }
 
+// ── ⑧ Tier3：auto_fix 整行删除真删行（无空行疤）+ next_step 说已修 ──
+{
+  const r = await run('m8.py', 'import os\nimport sys\n\nprint(sys.argv)\n', { auto_fix: true })
+  assert(r.fixes_applied && r.fixes_applied.imports_removed >= 1, `⑧ auto_fix 确实删了未用 import（得 ${JSON.stringify(r.fixes_applied)}）`)
+  assert(typeof r.next_step === 'string' && r.next_step.startsWith('Auto-fixed:'), `⑧ next_step 说已修而非再用 edit_transaction 修（得 ${r.next_step}）`)
+  const after = readFileSync(join(ws, 'm8.py'), 'utf-8')
+  assert(after.startsWith('import sys'), `⑧ 整行删除不留空行疤（得 ${JSON.stringify(after.slice(0, 40))}）`)
+}
+
+// ── ⑨ 复验 P3：JS 默认导入裸 `_` 未用是真死导入（旧下划线豁免整体放行）；`_foo` 仍豁免 ──
+{
+  const r = await run('m9.js', "import _ from 'lodash'\nimport _foo from './foo.js'\nexport const x = 1\n")
+  const uns = r.issues.filter(i => i.type === 'unused_import')
+  assert(uns.some(i => (i.unused || []).includes('_')), `⑨ 默认导入 _ 未用被报（得 ${JSON.stringify(uns.map(i => i.unused))}）`)
+  assert(!uns.some(i => (i.unused || []).includes('_foo')), `⑨ _foo 仍豁免不误报（得 ${JSON.stringify(uns.map(i => i.unused))}）`)
+}
+
 for (const d of [ws, data]) rmSync(d, { recursive: true, force: true })
 
 console.log(`== test-fix-imports-multiline: ${pass} passed, ${fail} failed ==`)

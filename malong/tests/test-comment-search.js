@@ -213,6 +213,22 @@ writeFileSync(join(WS, 'tests/locker.test.js'), '// 写入前必须核对备份�
   try { rmSync(D, { recursive: true, force: true }) } catch {}
 }
 
+// ── ⑮ ASCII 短语型字符串字面量进语料；单词型字符串不进（DSH 实测：'divide by zero' 搜不到）──
+{
+  const D = join(os.tmpdir(), 'opencode', 'cs-ascii-phrase')
+  try { rmSync(D, { recursive: true, force: true }) } catch {}
+  mkdirSync(D, { recursive: true })
+  writeFileSync(join(D, 'calc.py'), "def divide(a, b):\n    if b == 0:\n        raise ValueError('divide by zero')\n    return a / b\n")
+  writeFileSync(join(D, 'key.js'), "export const key = 'dividebyzero'\n")
+  const r = searchComments(D, 'divide by zero', { limit: 5 })
+  const h = r.hits.find(x => x.file === 'calc.py')
+  assert(!!h, '⑮ ASCII 短语字符串字面量必须可检（divide by zero）')
+  if (h) assert(h.text.includes('divide by zero'), '⑮ 命中片段应为字面量原文（得 ' + h.text + '）')
+  const r2 = searchComments(D, 'dividebyzero', { limit: 5 })
+  assert(r2.hits.length === 0, '⑮ 单词型字符串不进语料（避免配置字面量噪声，得 ' + r2.hits.length + '）')
+  try { rmSync(D, { recursive: true, force: true }) } catch {}
+}
+
 try { rmSync(WS, { recursive: true, force: true }) } catch {}
 console.log(`== test-comment-search: ${pass} passed, ${fail} failed ==`)
 process.exit(fail > 0 ? 1 : 0)

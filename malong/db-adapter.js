@@ -17,9 +17,26 @@ const EXPORT_THROTTLE_MS = 500
 
 let _backend = null // 'better-sqlite3' | 'sql.js'
 let _sqlJsInit = null
+// 后端选择证据（诊断用）：为什么选了这个后端、原生库版本、强制值。
+const _backendInfo = { forced: null, sqlite_version: null, native_error: null }
 
 function detectBackend() {
   if (_backend) return _backend
+  // 2026-11-30 下游工单（Windows 索引库恒定 disk I/O error）：原生 SQLite 的 WAL/mmap/文件锁
+  // 在个别 Windows 环境（杀软实时扫描、受限卷、网络盘）不可用，而 sql.js 后端只走普通 fs 读写。
+  // 给一个显式逃生口，同时保留 auto（原生可用就用原生）。
+  const raw = String(process.env.MALONG_INDEX_BACKEND || '').trim().toLowerCase()
+  const forced = raw === '' || raw === 'auto' ? null : raw
+  const wantNative = forced === 'better-sqlite3' || forced === 'native'
+  const wantSqljs = forced === 'sqljs' || forced === 'sql.js' || forced === 'wasm'
+  if (forced && !wantNative && !wantSqljs) {
+    console.error('[db-adapter] ignoring MALONG_INDEX_BACKEND=' + raw + ' (expected: auto | better-sqlite3 | sqljs)')
+  }
+  _backendInfo.forced = wantNative ? 'better-sqlite3' : wantSqljs ? 'sqljs' : null
+  if (wantSqljs) {
+    _backend = 'sql.js'
+    return _backend
+  }
   try {
     const Database = _require('better-sqlite3')
     // R2 (0.6.2): require() only proves the JS package exists. pnpm can leave
@@ -28,9 +45,15 @@ function detectBackend() {
     // throwaway in-memory DB so we degrade to sql.js instead of failing every
     // tool call later.
     const probe = new Database(':memory:')
+    try { _backendInfo.sqlite_version = probe.prepare('select sqlite_version() v').get().v } catch {}
     probe.close()
     _backend = 'better-sqlite3'
-  } catch {
+  } catch (e) {
+    _backendInfo.native_error = e && e.message ? e.message : String(e)
+    if (wantNative) {
+      // 显式点名原生后端却不可用：宁可报错，也不要静默换成 sql.js 让用户以为在用原生
+      throw new Error('MALONG_INDEX_BACKEND=' + forced + ' requested but better-sqlite3 is unusable: ' + _backendInfo.native_error)
+    }
     _backend = 'sql.js'
   }
   return _backend
@@ -402,16 +425,22 @@ class SqlJsDb {
 export async function createDb(path, opts = {}) {
   if (detectBackend() === 'better-sqlite3') {
     const Database = _require('better-sqlite3')
-    const db = new Database(path, opts)
+    // 2026-12-01 自查：preserveJournalMode 是本层的控制项，不交给原生库（它只认自己的选项）
+    const { preserveJournalMode, ...dbOpts } = opts
+    const db = new Database(path, dbOpts)
     // r9(B5)：SQLite 并发参数——无 busy_timeout 时多工具并发写直接 SQLITE_BUSY 抛错；
     // WAL 允许读写并发（此前 rollback journal 下读会阻塞写、health integrity_check 与写交错）。
     // 注意：WAL 产生 -wal/-shm 伴生文件，health GC 清理 workspace 目录时整体删，无残留
     // 测试提速旋钮（仅测试 env，默认 10s 不变）：BUSY 场景下 journal_mode=WAL 会按 busy_timeout
     // 实等；测试只需验证“报错不删库”，不需要真等。运行时读取，避免模块加载时固化。
     const busyEnv = Number(process.env.MALONG_TEST_DB_BUSY_TIMEOUT_MS)
-    const busyMs = Number.isFinite(busyEnv) && busyEnv > 0 ? busyEnv : 10000
+    // 2026-12-01 自查：调用方显式传的 timeout（openHealthy / health-check 的 5s）此前被这里无条件覆盖成
+    // 10s——「等 5s 就判死」的调用语义根本没生效。现在 env 旋钮 > opts.timeout > 默认 10s。
+    const busyMs = Number.isFinite(busyEnv) && busyEnv > 0 ? busyEnv : (Number(opts.timeout) > 0 ? Number(opts.timeout) : 10000)
     try { db.pragma('busy_timeout = ' + busyMs) } catch {}
-    try { db.pragma('journal_mode = WAL') } catch {}
+    // 2026-12-01：体检 / openHealthy 只想观测库的现状，不能让「打开」顺手把库切成 WAL——
+    // journal 模式由 code-index.initDb 统一决定（带兼容档标记的库不能被一次只读打开翻回 WAL）。
+    if (preserveJournalMode !== true) { try { db.pragma('journal_mode = WAL') } catch {} }
     return db
   }
   await initSqlJsOnce()
@@ -420,6 +449,19 @@ export async function createDb(path, opts = {}) {
 
 export function getBackendName() {
   return detectBackend()
+}
+
+export function getBackendInfo() {
+  const name = getBackendName()
+  return {
+    backend: name,
+    forced: _backendInfo.forced,
+    sqlite_version: _backendInfo.sqlite_version,
+    native_error: _backendInfo.native_error,
+    node: process.version,
+    platform: process.platform,
+    arch: process.arch,
+  }
 }
 
 // 关闭态判据——**后端中立**（专家 R16o 裁决 §5.4）。
