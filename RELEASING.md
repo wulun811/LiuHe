@@ -1,7 +1,7 @@
 # RELEASING — npm 发布操作手册（给 CI 维护团队）
 
-LiuHe 的 npm 发布链：打 `v*` 标签 → 4 平台 runner 构建 → 发 npm 平台包 → 发 npm 主包。
-主包 `@jieai/dsh-malong-bridge` 已在 npmjs 发布至 0.7.5（4 平台包 + 主包齐备）。下一个版本：升版本并全链测试后，打对应 `v<version>` tag 触发本流水线全自动发布（4 平台包 + 主包 + GitHub Release tarball）。
+LiuHe 的 npm 发布链（staged publishing）：打 `v*` 标签 → 4 平台 runner 构建并 `npm stage publish` 暂存 → 主包同队列暂存 → 维护者带 2FA 在 npmjs.com 审批（先 4 个平台包、后主包）→ 包正式上线；GitHub Release tarball 随流水线生成。
+主包 `@jieai/dsh-malong-bridge` 已在 npmjs 发布至 0.7.5（4 平台包 + 主包齐备）。下一个版本：升版本并全链测试后，打对应 `v<version>` tag 触发本流水线（暂存 + 生成 GitHub Release），再到 npmjs.com 完成审批。
 
 ## 1. 前置配置（一次性）
 

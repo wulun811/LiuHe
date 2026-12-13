@@ -43,6 +43,11 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org/
 
+      # staged publishing 需要 npm CLI ≥ 11.15（Node 22 自带的 npm 10 不够）
+      - name: Upgrade npm (staged publishing)
+        shell: bash
+        run: npm install -g npm@^11.15.0
+
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Build release
@@ -72,10 +77,11 @@ jobs:
           # -i.bak: BSD sed (macOS) requires a backup suffix argument; GNU sed accepts it too
           sed -i.bak "s/0.0.0-placeholder/$VER/" "$DIR/package.json" && rm -f "$DIR/package.json.bak"
 
-      # Publish only on tag pushes (the workflow only triggers on v* tags anyway)
-      - name: Publish npm platform package
+      # staged publishing（npm 11.15+）：CI 只把包放进暂存队列——暂存不需要 OTP，兼容所有令牌类型；
+      # 维护者带 2FA 在 npmjs.com 审批（npm stage approve / 网页）后才正式上线。
+      - name: Stage npm platform package
         working-directory: npm-platform/${{ matrix.npmdir }}
-        run: npm publish --access public --registry https://registry.npmjs.org
+        run: npm stage publish --access public --registry https://registry.npmjs.org
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
@@ -95,14 +101,20 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org/
 
+      - name: Upgrade npm (staged publishing)
+        shell: bash
+        run: npm install -g npm@^11.15.0
+
       - uses: actions/download-artifact@v7
         with:
           path: artifacts
       - name: List artifacts
         run: find artifacts -type f
 
-      # --- npm main bundle package: build from malong/dsh/bundle + publish after all platform pkgs ---
-      - name: Build and publish main bundle package (npm)
+      # --- npm main bundle package: build from malong/dsh/bundle + stage after all platform pkgs ---
+      # staged publishing：与平台包同一队列，维护者在 npmjs.com 审批后才上线。
+      # 审批顺序建议先 4 个平台包、再主包（主包的 optionalDependencies 指向平台包版本）。
+      - name: Build and stage main bundle package (npm)
         shell: bash
         run: |
           set -euo pipefail
@@ -111,7 +123,7 @@ jobs:
           cd malong/dsh/bundle
           sed -i "0,/\"version\": \"[^\"]*\"/s//\"version\": \"$VER\"/" package.json
           sed -i -E "s/(@jieai\/malong-parse-(linux-x64|darwin-x64|darwin-arm64|win32-x64)\": \")[^\"]*\"/\1$VER\"/" package.json
-          npm publish --access public --registry https://registry.npmjs.org
+          npm stage publish --access public --registry https://registry.npmjs.org
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
