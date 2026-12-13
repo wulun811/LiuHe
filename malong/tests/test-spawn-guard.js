@@ -177,6 +177,11 @@ if (!isWin) {
 //   ② 父进程也被强杀 → 活跃记录留在状态目录，下一个 malong 进程启动时清扫。
 if (isWin) {
   console.log('  - skip ⑧：Windows 无 /proc 核对与进程组')
+} else if (process.platform !== 'linux') {
+  // 2026-12-13 macOS CI 实测：活跃记录与清扫只在 Linux 实现（CAN_SWEEP，靠 /proc starttime
+  // 核对进程身份）；macOS 没有 /proc，产品只走「父进程收组」这一条路——记录永远不会写，
+  // 这两段在这里必然假红。明确跳过（不是通过），Linux CI 覆盖。
+  console.log('  - skip ⑧：活跃记录/清扫只在 Linux 实现（macOS 无 /proc starttime 核对，走父进程收组）')
 } else {
   const dir = join(os.tmpdir(), 'opencode')
   const script = join(dir, 'sg-kill-parent-' + Date.now() + '.mjs')
